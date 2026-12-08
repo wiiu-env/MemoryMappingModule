@@ -3,12 +3,13 @@
 #include "logger.h"
 #include "memory_mapping.h"
 #include "version.h"
-#include <coreinit/debug.h>
+
 #include <function_patcher/function_patching.h>
 #include <wums.h>
-#ifdef DEBUG
-#include "logger.h"
-#endif
+
+#include <coreinit/debug.h>
+#include <coreinit/dynload.h>
+#include <coreinit/memdefaultheap.h>
 
 #define VERSION "v0.2.7"
 
@@ -18,40 +19,40 @@ WUMS_MODULE_INIT_BEFORE_RELOCATION_DONE_HOOK();
 WUMS_DEPENDS_ON(homebrew_kernel);
 WUMS_DEPENDS_ON(homebrew_functionpatcher);
 
-#include <coreinit/dynload.h>
-#include <coreinit/memdefaultheap.h>
-
-// We can't use the functions from libfunctionpatcher. Defined in functionpatcher.def
+// We can't use the functions from libfunctionpatcher (FunctionPatcher_InitLibrary needs OSDynLoad_Acquire, which
+// isn't patched yet). Defined in functionpatcher.def.
 extern "C" FunctionPatcherStatus FPAddFunctionPatch(function_replacement_data_t *function_data, PatchedFunctionHandle *outHandle, bool *outHasBeenPatched);
 
-void UpdateFunctionPointer() {
-    // We need the real MEMAllocFromDefaultHeapEx/MEMFreeToDefaultHeap function pointer to force-allocate memory on the default heap.
-    // Our custom heap doesn't work (yet) for threads and causes an app panic.
-    OSDynLoad_Module coreinitModule;
-    if (OSDynLoad_Acquire("coreinit", &coreinitModule) != OS_DYNLOAD_OK) {
-        DEBUG_FUNCTION_LINE_ERR("Failed to acquire coreinit.rpl");
-        OSFatal("FunctionPatcherModule: Failed to acquire coreinit.rpl");
-    }
-    /* Memory allocation functions */
-    uint32_t *allocPtr, *freePtr;
-    if (OSDynLoad_FindExport(coreinitModule, OS_DYNLOAD_EXPORT_DATA, "MEMAllocFromDefaultHeapEx", reinterpret_cast<void **>(&allocPtr)) != OS_DYNLOAD_OK) {
-        DEBUG_FUNCTION_LINE_ERR("OSDynLoad_FindExport for MEMAllocFromDefaultHeapEx");
-        OSFatal("MemoryMappingModule: OSDynLoad_FindExport for MEMAllocFromDefaultHeapEx");
-    }
-    if (OSDynLoad_FindExport(coreinitModule, OS_DYNLOAD_EXPORT_DATA, "MEMFreeToDefaultHeap", reinterpret_cast<void **>(&freePtr)) != OS_DYNLOAD_OK) {
-        DEBUG_FUNCTION_LINE_ERR("OSDynLoad_FindExport for MEMFreeToDefaultHeap");
-        OSFatal("MemoryMappingModule: OSDynLoad_FindExport for MEMFreeToDefaultHeap");
-    }
+namespace {
+    bool setup_done = false;
 
-    gMEMAllocFromDefaultHeapExForThreads = (void *(*) (uint32_t, int) ) * allocPtr;
-    gMEMFreeToDefaultHeapForThreads      = (void (*)(void *)) * freePtr;
-}
+    // We need the real MEMAllocFromDefaultHeapEx/MEMFreeToDefaultHeap function pointer to force-allocate memory on the
+    // default heap. Our custom heap doesn't work (yet) for threads and causes an app panic.
+    void UpdateFunctionPointer() {
+        OSDynLoad_Module coreinit_module;
+        if (OSDynLoad_Acquire("coreinit", &coreinit_module) != OS_DYNLOAD_OK) {
+            OSFatal("homebrew_memorymapping: Failed to acquire coreinit.rpl");
+        }
+        uint32_t *alloc_ptr = nullptr;
+        uint32_t *free_ptr  = nullptr;
+        if (OSDynLoad_FindExport(coreinit_module, OS_DYNLOAD_EXPORT_DATA, "MEMAllocFromDefaultHeapEx", reinterpret_cast<void **>(&alloc_ptr)) != OS_DYNLOAD_OK) {
+            OSFatal("homebrew_memorymapping: OSDynLoad_FindExport for MEMAllocFromDefaultHeapEx failed");
+        }
+        if (OSDynLoad_FindExport(coreinit_module, OS_DYNLOAD_EXPORT_DATA, "MEMFreeToDefaultHeap", reinterpret_cast<void **>(&free_ptr)) != OS_DYNLOAD_OK) {
+            OSFatal("homebrew_memorymapping: OSDynLoad_FindExport for MEMFreeToDefaultHeap failed");
+        }
+
+        gMEMAllocFromDefaultHeapExForThreads = (void *(*) (uint32_t, int) ) * alloc_ptr;
+        gMEMFreeToDefaultHeapForThreads      = (void (*)(void *)) * free_ptr;
+    }
+} // namespace
 
 WUMS_INITIALIZE(args) {
-    static uint8_t ucSetupRequired = 1;
-    if (!ucSetupRequired) {
+    (void) args;
+    if (setup_done) {
         return;
     }
+    setup_done = true;
 
 #ifdef DEBUG
     initLogging();
@@ -59,8 +60,7 @@ WUMS_INITIALIZE(args) {
 
     UpdateFunctionPointer();
 
-    ucSetupRequired = 0;
-    MemoryMapping_setupMemoryMapping();
+    MemoryMapping_SetupMemoryMapping();
     MemoryMapping_CreateHeaps();
 
     /* We can not use FunctionPatcher_InitLibrary here because OSDynLoadAcquire is not patched yet.
@@ -69,9 +69,9 @@ WUMS_INITIALIZE(args) {
     }*/
 
     for (uint32_t i = 0; i < function_replacements_size; i++) {
-        bool wasPatched = false;
+        bool was_patched = false;
         // We don't need to save the handles because we never restore them anyway.
-        if (FPAddFunctionPatch(&function_replacements[i], nullptr, &wasPatched) != FUNCTION_PATCHER_RESULT_SUCCESS || !wasPatched) {
+        if (FPAddFunctionPatch(&function_replacements[i], nullptr, &was_patched) != FUNCTION_PATCHER_RESULT_SUCCESS || !was_patched) {
             OSFatal("homebrew_memorymapping: Failed to patch function");
         }
     }
@@ -87,16 +87,15 @@ WUMS_APPLICATION_STARTS() {
 #endif
     OSReport("Running MemoryMappingModule " VERSION VERSION_EXTRA "\n");
 
-    MemoryMapping_checkHeaps();
+    MemoryMapping_CheckHeaps();
 
     // Now we can update the pointer with the "real" functions
     gMEMAllocFromDefaultHeapExForThreads = MEMAllocFromDefaultHeapEx;
     gMEMFreeToDefaultHeapForThreads      = MEMFreeToDefaultHeap;
 }
 
-
 WUMS_APPLICATION_ENDS() {
-    MemoryMapping_checkHeaps();
+    MemoryMapping_CheckHeaps();
 #ifdef DEBUG
     deinitLogging();
 #endif
