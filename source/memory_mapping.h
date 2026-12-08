@@ -1,230 +1,149 @@
 #pragma once
 
 #include <coreinit/memheap.h>
+
+#include <array>
 #include <cstddef>
+#include <cstdint>
 
-#ifdef __cplusplus
-extern "C" {
-#endif
+constexpr uint32_t SEGMENT_UNIQUE_ID = 0x00AABBCC; // VSID of SR8. Chosen arbitrary.
+constexpr uint32_t PAGE_INDEX_SHIFT  = 32 - 15;    // 128 KB pages (Cafe OS runs the MMU in large page mode)
+constexpr uint32_t PAGE_INDEX_MASK   = (1 << (28 - PAGE_INDEX_SHIFT)) - 1;
+constexpr uint32_t PAGE_SIZE         = 1 << PAGE_INDEX_SHIFT;
 
-#include <kernel/kernel.h>
-#include <kernel/kernel_defs.h>
-#include <stdint.h>
+template<typename>
+struct AddressRange {
+    uint32_t start;
+    uint32_t end;
 
-typedef struct pageInformation_ {
-    uint32_t addr;
-    uint32_t size;
-    uint32_t ks;
-    uint32_t kp;
-    uint32_t nx;
-    uint32_t pp;
-    uint32_t phys;
-} pageInformation;
-
-typedef struct _memory_values_t {
-    uint32_t start_address;
-    uint32_t end_address;
-} memory_values_t;
-
-typedef struct _memory_mapping_t {
-    uint32_t effective_start_address;
-    uint32_t effective_end_address;
-    const memory_values_t *physical_addresses;
-} memory_mapping_t;
-
-#define SEGMENT_UNIQUE_ID       0x00AABBCC // Unique ID. Chosen arbitrary.
-#define PAGE_INDEX_SHIFT        (32 - 15)
-#define PAGE_INDEX_MASK         ((1 << (28 - PAGE_INDEX_SHIFT)) - 1)
-
-#define MEMORY_START_BASE       0x80000000
-#define MEMORY_START_VIDEO_BASE (MEMORY_START_BASE + 0x08000000)
-
-
-// clang-format off
-const memory_values_t mem_vals_heap_1[] = {
-        {0x28000000 + 0x06620000 + 0x2A0000, 0x28000000 + 0x07F80000}, // size: 23296 kB
-        {0,                       0}
+    [[nodiscard]] constexpr uint32_t size() const { return end - start; }
+    [[nodiscard]] constexpr bool contains(uint32_t address) const { return address >= start && address < end; }
 };
-// clang-format on
 
-#define MEMORY_HEAP0_SIZE       0x16C0000
-#define MEMORY_HEAP0            MEMORY_START_BASE
+using EffectiveRegion = AddressRange<struct EffectiveTag>;
+using PhysicalRegion  = AddressRange<struct PhysicalTag>;
 
-// clang-format off
-const memory_values_t mem_vals_heap_2[] = {
-        {0x28000000 + 0x09000000, 0x28000000 + 0x09E20000}, // size: 14464 kB
-        {0,                       0}
+// IBAT4/DBAT5 map BAT_REGION_EFFECTIVE to BAT_REGION_PHYSICAL on all cores.
+constexpr uint32_t BAT_REGION_EFFECTIVE_START  = 0x00800000;
+constexpr PhysicalRegion BAT_REGION_PHYSICAL   = {0x30800000, 0x31000000}; // 8 MB
+constexpr EffectiveRegion BAT_REGION_EFFECTIVE = {BAT_REGION_EFFECTIVE_START, BAT_REGION_EFFECTIVE_START + BAT_REGION_PHYSICAL.size()};
+// BATU: BEPI | BL | Vs | Vp. BATL: BRPN | WIMG 0010 | PP 2 (read/write).
+constexpr uint32_t BAT_UPPER = BAT_REGION_EFFECTIVE.start | (((BAT_REGION_PHYSICAL.size() >> 17) - 1) << 2) | 0x3;
+constexpr uint32_t BAT_LOWER = BAT_REGION_PHYSICAL.start | (0x2 << 3) | 0x2;
+
+// Heaps mapped one after another from MEMORY_START_BASE. Every heap is one physical region, so a
+// buffer allocated from it is physically contiguous (needed for IPC/DMA).
+constexpr PhysicalRegion HEAP_REGIONS[] = {
+        {0x2E8C0000, 0x2FF80000}, // heap 1, 23296 kB
+        {0x31000000, 0x31E20000}, // heap 2, 14464 kB
+        {0x2D8E0000, 0x2E000000}, // heap 3, 7296 kB
+        {0x2D3C0000, 0x2D880000}, // heap 4, 4864 kB
 };
-// clang-format on
+constexpr size_t HEAP_COUNT = std::size(HEAP_REGIONS);
 
-#define MEMORY_HEAP1_SIZE       0xE20000
-#define MEMORY_HEAP1            (MEMORY_HEAP0 + MEMORY_HEAP0_SIZE)
+// The GPU can't reach 0x28000000-0x32000000, so video memory comes from the loader's shared read heap
+// (tracking at 0xFA000000 + 0x18 + 0x830).
+constexpr PhysicalRegion VIDEO_REGION = {0x1A020000, 0x1AE80000}; // 14720 kB
 
-// clang-format off
-const memory_values_t mem_vals_heap_3[] = {
-        {0x28000000 + 0x058E0000, 0x28000000 + 0x06000000}, // size: 7296 kB
-        {0,                       0}
+constexpr uint32_t MEMORY_START_BASE       = 0x80000000; // SR8, unused by Cafe OS
+constexpr uint32_t MEMORY_START_VIDEO_BASE = MEMORY_START_BASE + 0x08000000;
+
+// One region mapped through the page table: [effective.start, effective.end) -> physical, one MEMExpHeap at effective.start.
+struct MappedRegion {
+    EffectiveRegion effective;
+    PhysicalRegion physical;
+    bool is_video;
+
+    [[nodiscard]] constexpr bool containsEffective(const uint32_t address) const { return effective.contains(address); }
 };
-// clang-format on
 
-#define MEMORY_HEAP2_SIZE       0x720000
-#define MEMORY_HEAP2            (MEMORY_HEAP1 + MEMORY_HEAP1_SIZE)
+constexpr size_t MAPPED_REGION_COUNT = HEAP_COUNT + 1; // the heaps, then the video region
 
-// clang-format off
-const memory_values_t mem_vals_heap_4[] = {
-        {0x28000000 + 0x053C0000, 0x28000000 + 0x05880000}, // size: 4864 kB
-        {0,                       0}
-};
-// clang-format on
+constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MakeMappedRegions() {
+    std::array<MappedRegion, MAPPED_REGION_COUNT> regions = {};
+    uint32_t ea                                           = MEMORY_START_BASE;
+    for (size_t i = 0; i < HEAP_COUNT; i++) {
+        regions[i] = {{ea, ea + HEAP_REGIONS[i].size()}, HEAP_REGIONS[i], false};
+        ea += HEAP_REGIONS[i].size();
+    }
+    regions[HEAP_COUNT] = {{MEMORY_START_VIDEO_BASE, MEMORY_START_VIDEO_BASE + VIDEO_REGION.size()}, VIDEO_REGION, true};
+    return regions;
+}
 
-#define MEMORY_HEAP3_SIZE       0x4C0000
-#define MEMORY_HEAP3            (MEMORY_HEAP2 + MEMORY_HEAP2_SIZE)
+// Sorted by effective address.
+constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MAPPED_REGIONS = MakeMappedRegions();
 
-#define MEMORY_HEAP4            (MEMORY_HEAP3 + MEMORY_HEAP3_SIZE)
+namespace MemoryMappingChecks {
+    template<typename Tag>
+    constexpr bool IsValid(const AddressRange<Tag> &r) {
+        return r.start < r.end && (r.start % PAGE_SIZE) == 0 && (r.end % PAGE_SIZE) == 0;
+    }
 
-// clang-format off
-const memory_values_t mem_vals_video[] = {
-        // The GPU doesn't have access to the 0x28000000 - 0x32000000 area, so we need memory from somewhere else.
-        // From the SharedReadHeap of the loader.
-        //
-        // #define TinyHeap_Alloc ((int32_t (*)(void* heap, int32_t size, int32_t align,void ** outPtr))0x0101235C)
-        // #define TinyHeap_Free ((void (*)(void* heap, void * ptr))0x01012814)
-        // uint32_t SharedReadHeapTrackingAddr = 0xFA000000 + 0x18 + 0x830 // see https://github.com/decaf-emu/decaf-emu/blob/master/src/libdecaf/src/cafe/loader/cafe_loader_shared.cpp#L490
-        //
-        // Map the area of the heap to somewhere in the user space and test allocation with
-        // void * heap = (void*) SharedReadHeapTrackingAddr - [delta due mapping e.g (0xF8000000 + 0x80000000)];
-        // int size = 0x20000; // value have to be a multiple of 0x20000;
-        // while(true){
-        //     void * outPtr = nullptr;
-        //     if(TinyHeap_Alloc(heap,size, 0x20000,&outPtr) == 0){ // value have to be a multiple of 0x20000;
-        //         DEBUG_FUNCTION_LINE("Allocated %d kb on heap %08X (PA %08X)\n",size/1024,(uint32_t)outPtr, OSEffectiveToPhysical(outPtr));
-        //         TinyHeap_Free(heap, outPtr);
-        //     }else{
-        //         DEBUG_FUNCTION_LINE("Failed %08X\n",(uint32_t)outPtr);
-        //         break;
-        //     }
-        //     size += 0x20000; // value have to be a multiple of 0x20000;
-        // }
-        //
-        {0x1A020000, 0x1A020000 + 0xE60000},  // size: 14720 kB
-        // The following chunk were empty while early tests and are maybe promising. However we can get 15mb from
-        // a loader heap. Which should be enough for now.
-        //{0x14000000 + 0x02E00000 , 0x14000000 +0x034E0000}, // size: 7040 kB
-        //{0x14000000 + 0x02820000 , 0x14000000 +0x02C20000}, // size: 4096 kB
-        //{0x14000000 + 0x05AE0000 , 0x14000000 +0x06000000}, // size: 5248 kB
-        //{0x14000000 + 0x08040000 , 0x14000000 +0x08400000}, // size: 3840 kB
-        //{0x18000000 , 0x18000000 +0x3000000}, // size: 3840 kB
-        {0,          0}
-};
-// clang-format on
+    template<typename Tag>
+    constexpr bool Overlap(const AddressRange<Tag> &a, const AddressRange<Tag> &b) {
+        return a.start < b.end && b.start < a.end;
+    }
 
-#define MEMORY_START_VIDEO      MEMORY_START_VIDEO_BASE
-#define MEMORY_END_VIDEO        (MEMORY_START_VIDEO + 0xE60000)
+    // All mapped regions plus the BAT region, either the physical or the effective side.
+    template<typename Tag>
+    constexpr std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> AllRegions(AddressRange<Tag> MappedRegion::*side, const AddressRange<Tag> &bat) {
+        std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> all = {};
+        for (size_t i = 0; i < MAPPED_REGION_COUNT; i++) {
+            all[i] = MAPPED_REGIONS[i].*side;
+        }
+        all[MAPPED_REGION_COUNT] = bat;
+        return all;
+    }
 
-// clang-format off
-const memory_mapping_t mem_mapping[] = {
-        {MEMORY_HEAP0,       MEMORY_HEAP1,     mem_vals_heap_1},
-        {MEMORY_HEAP1,       MEMORY_HEAP2,     mem_vals_heap_2},
-        {MEMORY_HEAP2,       MEMORY_HEAP3,     mem_vals_heap_3},
-        {MEMORY_HEAP3,       MEMORY_HEAP4,     mem_vals_heap_4},
-        {MEMORY_START_VIDEO, MEMORY_END_VIDEO, mem_vals_video},
-        {0, 0,                                 nullptr}
-};
-// clang-format on
+    template<typename Tag, size_t N>
+    constexpr bool AllValidAndDisjoint(const std::array<AddressRange<Tag>, N> &regions) {
+        for (size_t i = 0; i < N; i++) {
+            if (!IsValid(regions[i])) {
+                return false;
+            }
+            for (size_t j = i + 1; j < N; j++) {
+                if (Overlap(regions[i], regions[j])) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+} // namespace MemoryMappingChecks
 
-// clang-format off
-// Values needs to be aligned to 0x20000 and size needs to be a multiple of 0x20000
-const memory_values_t mem_vals_heap[] = {
-        // 5.5.2 EUR
-        {0x28000000 + 0x09000000, 0x28000000 + 0x09E20000}, // size: 14464 kB
-        {0x28000000 + 0x058E0000, 0x28000000 + 0x06000000}, // size: 7296 kB
-        {0x28000000 + 0x053C0000, 0x28000000 + 0x05880000}, // size: 4864 kB
-        //{0x28000000 + 0x08C20000, 0x28000000 + 0x08F20000}, // size: 3072 kB is part of BAT mapping.
-        {0x28000000 + 0x00900000, 0x28000000 + 0x00B00000}, // size: 2048 kB
+static_assert(MemoryMappingChecks::AllValidAndDisjoint(MemoryMappingChecks::AllRegions(&MappedRegion::physical, BAT_REGION_PHYSICAL)),
+              "physical regions must be 128 KB aligned and must not overlap");
+static_assert(MemoryMappingChecks::AllValidAndDisjoint(MemoryMappingChecks::AllRegions(&MappedRegion::effective, BAT_REGION_EFFECTIVE)),
+              "effective regions must be 128 KB aligned and must not overlap");
 
-        {0x28000000 + 0x02060000, 0x28000000 + 0x021A0000}, // size: 1280 kB
-        {0x28000000 + 0x083C0000, 0x28000000 + 0x084C0000}, // size: 1024 kB
-        {0x28000000 + 0x003C0000, 0x28000000 + 0x004C0000}, // size: 1024 kB
-        {0x28000000 + 0x02BC0000, 0x28000000 + 0x02CA0000}, // size: 896 kB
-        {0x28000000 + 0x080E0000, 0x28000000 + 0x08180000}, // size: 640 kB
-        {0x28000000 + 0x000E0000, 0x28000000 + 0x00160000}, // size: 512 kB
-        {0x28000000 + 0x00E40000, 0x28000000 + 0x00EC0000}, // size: 512 kB
-        {0x28000000 + 0x00EE0000, 0x28000000 + 0x00F60000}, // size: 512 kB
-        {0x28000000 + 0x00FA0000, 0x28000000 + 0x01020000}, // size: 512 kB
-        {0x28000000 + 0x086E0000, 0x28000000 + 0x08760000}, // size: 512 kB
-        {0x28000000 + 0x04B60000, 0x28000000 + 0x04B80000}, // size: 128 kB
-        // This chunk was reduced several times, it _might_ be dangerous to use, let's put it right to the end.
-        {0x28000000 + 0x01040000, 0x28000000 + 0x01340000}, // size: 3072 kB
+static_assert((BAT_REGION_PHYSICAL.size() & (BAT_REGION_PHYSICAL.size() - 1)) == 0 && BAT_REGION_PHYSICAL.size() >= 0x20000, "BAT size must be a power of two >= 128 KB");
+static_assert((BAT_REGION_PHYSICAL.start % BAT_REGION_PHYSICAL.size()) == 0 && (BAT_REGION_EFFECTIVE_START % BAT_REGION_PHYSICAL.size()) == 0, "BAT must be aligned to its size");
+static_assert(MAPPED_REGIONS[HEAP_COUNT].effective.end <= MEMORY_START_BASE + 0x10000000, "video area leaves segment 8");
 
-        // Not usable on 5.5.2
-        //
-        // Used in notifications {0x28000000 + 0x01720000, 0x28000000 + 0x018A0000}, // size: 1536 kB
-        //                       {0x28000000 + 0x03820000, 0x28000000 + 0x038C0000}, // size: 640 kB
-        //                       {0x28000000 + 0x03920000, 0x28000000 + 0x039A0000}, // size: 512 kB
-        // Used in notifications {0x28000000 + 0x04B80000, 0x28000000 + 0x051E0000}, // size: 6528 kB
-        //                       {0x28000000 + 0x08F20000, 0x28000000 + 0x09000000}, // size: 896 kB
-
-        //                       {0x28000000 + 0x013A0000, 0x28000000 + 0x013C0000}, // size: 128 kB
-
-        // Porting to other/newer firmware:
-        // Map this to check for free regions.
-        // Use MemoryMapper::testFreeMemory() to see regions with are 0x00000000;
-        // Then map the promising regions, and do the write/read check.
-        // Writing numbers into the area, open the home menu and all background apps an check if anything was
-        // overridden.
-        // {0x28000000 + 0x00000000, 0x28000000 + 0x0A000000},              //
-
-        {0,                       0}
-};
-// clang-format on
-
-
-uint32_t MemoryMapping_MEMGetAllocatableSize();
-
-uint32_t MemoryMapping_MEMGetAllocatableSizeEx(uint32_t align);
-
-bool MemoryMapping_isMemoryMapped();
-
-void MemoryMapping_setupMemoryMapping();
-
-uint32_t MemoryMapping_GetFreeSpace();
+// Sets up the BAT, segment register 8 and the page table entries of all regions.
+void MemoryMapping_SetupMemoryMapping();
 
 void MemoryMapping_CreateHeaps();
 
-void MemoryMapping_DestroyHeaps();
+void MemoryMapping_CheckHeaps();
 
-void MemoryMapping_printPageTableTranslation(sr_table_t srTable, uint32_t *translation_table);
+void *MemoryMapping_Alloc(uint32_t size, int32_t align);
 
-void MemoryMapping_writeTestValuesToMemory();
+void *MemoryMapping_AllocVideoMemory(uint32_t size, int32_t align);
 
-void MemoryMapping_readTestValuesFromMemory();
+void MemoryMapping_Free(void *ptr);
 
-void MemoryMapping_searchEmptyMemoryRegions();
+MEMHeapHandle MemoryMapping_FindContainHeap(void *block);
 
-void MemoryMapping_checkHeaps();
+// Return 0 if the address is not mapped by this module.
+uint32_t MemoryMapping_EffectiveToPhysical(uint32_t address);
 
-void *MemoryMapping_alloc(uint32_t size, int32_t align);
+uint32_t MemoryMapping_PhysicalToEffective(uint32_t address);
 
-void *MemoryMapping_allocVideoMemory(uint32_t size, int32_t align);
+// Debug
 
-void MemoryMapping_free(void *ptr);
+uint32_t MemoryMapping_GetAllocatableSize();
 
-MEMHeapHandle MemoryMapping_MEMFindContainHeap(void *block);
+uint32_t MemoryMapping_GetAllocatableSizeEx(uint32_t align);
 
-uint32_t MemoryMapping_getAreaSizeFromPageTable(uint32_t start, uint32_t maxSize);
-
-uint32_t MemoryMapping_PhysicalToEffective(uint32_t phyiscalAddress);
-
-uint32_t MemoryMapping_EffectiveToPhysical(uint32_t effectiveAddress);
-
-void MemoryMapping_memoryMappingForRegions(const memory_mapping_t *memory_mapping, sr_table_t SRTable, uint32_t *translation_table);
-
-bool MemoryMapping_mapMemory(uint32_t pa_start_address, uint32_t pa_end_address, uint32_t ea_start_address, sr_table_t SRTable, uint32_t *translation_table);
-
-bool MemoryMapping_getPageEntryForAddress(uint32_t SDR1, uint32_t addr, uint32_t vsid, uint32_t *translation_table, uint32_t *oPTEH, uint32_t *oPTEL, bool checkSecondHash);
-
-bool MemoryMapping_getPageEntryForAddressEx(uint32_t pageMask, uint32_t addr, uint32_t vsid, uint32_t primaryHash, uint32_t *translation_table, uint32_t *oPTEH, uint32_t *oPTEL, uint32_t H);
-
-#ifdef __cplusplus
-}
-#endif
+uint32_t MemoryMapping_GetFreeSpace();

@@ -3,8 +3,7 @@
 #include <wums.h>
 
 void MemoryMappingFree(void *ptr) {
-    //DEBUG_FUNCTION_LINE("[%08X] free", ptr);
-    MemoryMapping_free(ptr);
+    MemoryMapping_Free(ptr);
 }
 
 uint32_t MemoryMappingEffectiveToPhysical(uint32_t address) {
@@ -16,23 +15,18 @@ uint32_t MemoryMappingPhysicalToEffective(uint32_t address) {
 }
 
 void *MemoryMappingAlloc(uint32_t size) {
-    void *res = MemoryMapping_alloc(size, 0x04);
-    //DEBUG_FUNCTION_LINE("[res: %08X] alloc %d ", res, size);
-    return res;
+    return MemoryMapping_Alloc(size, 0x04);
 }
 
 void *MemoryMappingAllocEx(uint32_t size, int32_t align) {
-    void *res = MemoryMapping_alloc(size, align);
-    //DEBUG_FUNCTION_LINE("[res %08X] allocEX %d %d ", res, size, align);
-    return res;
+    return MemoryMapping_Alloc(size, align);
 }
 
 void *MemoryMappingAllocForGX2Ex(uint32_t size, int32_t align) {
-    void *res = MemoryMapping_allocVideoMemory(size, align);
-    //DEBUG_FUNCTION_LINE("[res %08X] allocEX %d %d ", res, size, align);
-    return res;
+    return MemoryMapping_AllocVideoMemory(size, align);
 }
 
+// Exported as data: the address of the function, so it can be used before the relocations are done.
 uint32_t MEMAllocFromMappedMemory __attribute__((__section__(".data")))         = (uint32_t) MemoryMappingAlloc;
 uint32_t MEMAllocFromMappedMemoryEx __attribute__((__section__(".data")))       = (uint32_t) MemoryMappingAllocEx;
 uint32_t MEMAllocFromMappedMemoryForGX2Ex __attribute__((__section__(".data"))) = (uint32_t) MemoryMappingAllocForGX2Ex;

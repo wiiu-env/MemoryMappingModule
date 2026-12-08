@@ -2,10 +2,10 @@
 #include "memory_mapping.h"
 #include <coreinit/memheap.h>
 
-DECL_FUNCTION(uint32_t, KiEffectiveToPhysical, uint32_t addressSpace, uint32_t virtualAddress) {
-    uint32_t result = real_KiEffectiveToPhysical(addressSpace, virtualAddress);
+DECL_FUNCTION(uint32_t, KiEffectiveToPhysical, uint32_t address_space, uint32_t virtual_address) {
+    uint32_t result = real_KiEffectiveToPhysical(address_space, virtual_address);
     if (result == 0) {
-        return MemoryMapping_EffectiveToPhysical(virtualAddress);
+        return MemoryMapping_EffectiveToPhysical(virtual_address);
     }
     return result;
 }
@@ -27,43 +27,43 @@ DECL_FUNCTION(int32_t, KiValidateUserCodeRange, uint32_t address, uint32_t size)
     return real_KiValidateUserCodeRange(address, size);
 }
 
-DECL_FUNCTION(int32_t, sCheckDataRange, uint32_t address, uint32_t maxDataSize) {
+DECL_FUNCTION(int32_t, sCheckDataRange, uint32_t address, uint32_t max_data_size) {
     if ((address >= 0x00800000 && address < 0x01000000) || (address & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
         return 1;
     }
 
-    return real_sCheckDataRange(address, maxDataSize);
+    return real_sCheckDataRange(address, max_data_size);
 }
 
-DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveCached, uint32_t addressSpace, uint32_t virtualAddress) {
-    uint32_t result = real_KiPhysicalToEffectiveCached(addressSpace, virtualAddress);
+DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveCached, uint32_t address_space, uint32_t physical_address) {
+    uint32_t result = real_KiPhysicalToEffectiveCached(address_space, physical_address);
     if (result == 0) {
-        return MemoryMapping_PhysicalToEffective(virtualAddress);
+        return MemoryMapping_PhysicalToEffective(physical_address);
     }
     return result;
 }
 
-DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveUncached, uint32_t addressSpace, uint32_t virtualAddress) {
-    uint32_t result = real_KiPhysicalToEffectiveUncached(addressSpace, virtualAddress);
+DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveUncached, uint32_t address_space, uint32_t physical_address) {
+    uint32_t result = real_KiPhysicalToEffectiveUncached(address_space, physical_address);
     if (result == 0) {
-        return MemoryMapping_PhysicalToEffective(virtualAddress);
+        return MemoryMapping_PhysicalToEffective(physical_address);
     }
     return result;
 }
 
-DECL_FUNCTION(uint32_t, IPCKDriver_ValidatePhysicalAddress, uint32_t u1, uint32_t physStart, uint32_t physEnd) {
-    uint32_t result = MemoryMapping_PhysicalToEffective(physStart) > 0;
+DECL_FUNCTION(uint32_t, IPCKDriver_ValidatePhysicalAddress, uint32_t request, uint32_t physical_address, uint32_t size) {
+    uint32_t result = MemoryMapping_PhysicalToEffective(physical_address) > 0;
     if (result) {
         return result;
     }
 
-    return real_IPCKDriver_ValidatePhysicalAddress(u1, physStart, physEnd);
+    return real_IPCKDriver_ValidatePhysicalAddress(request, physical_address, size);
 }
 
-DECL_FUNCTION(uint32_t, KiIsEffectiveRangeValid, uint32_t addressSpace, uint32_t virtualAddress, uint32_t size) {
-    uint32_t result = real_KiIsEffectiveRangeValid(addressSpace, virtualAddress, size);
+DECL_FUNCTION(uint32_t, KiIsEffectiveRangeValid, uint32_t address_space, uint32_t virtual_address, uint32_t size) {
+    uint32_t result = real_KiIsEffectiveRangeValid(address_space, virtual_address, size);
     if (result == 0) {
-        result = MemoryMapping_EffectiveToPhysical(virtualAddress) > 0;
+        result = MemoryMapping_EffectiveToPhysical(virtual_address) > 0;
     }
     return result;
 }
@@ -72,8 +72,8 @@ DECL_FUNCTION(uint32_t, KiIsEffectiveRangeValid, uint32_t addressSpace, uint32_t
 #define k_memcpy ((void(*)(void *, void *, uint32_t))(0xfff09e44))
 // clang-format on
 
-DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *src, uint32_t size, void *dst, bool isRead) {
-    if (real_KiGetOrPutUserData(src, size, dst, isRead)) {
+DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *src, uint32_t size, void *dst, bool is_read) {
+    if (real_KiGetOrPutUserData(src, size, dst, is_read)) {
         return 1;
     }
 
@@ -82,9 +82,9 @@ DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *src, uint32_t size, void *dst,
         return 0;
     }
 
-    if (isRead) {
+    if (is_read) {
         k_memcpy(dst, src, size);
-    } else if (!isRead && MemoryMapping_EffectiveToPhysical((uint32_t) src) > 0) {
+    } else if (!is_read && MemoryMapping_EffectiveToPhysical((uint32_t) src) > 0) {
         // src and dst are swapped here
         k_memcpy(src, dst, size);
     }
@@ -92,7 +92,7 @@ DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *src, uint32_t size, void *dst,
 }
 
 DECL_FUNCTION(MEMHeapHandle, MEMFindContainHeap, void *block) {
-    auto result = MemoryMapping_MEMFindContainHeap(block);
+    auto result = MemoryMapping_FindContainHeap(block);
     if (result == nullptr) {
         return real_MEMFindContainHeap(block);
     }
@@ -102,16 +102,16 @@ DECL_FUNCTION(MEMHeapHandle, MEMFindContainHeap, void *block) {
 
 DECL_FUNCTION(int32_t, LiValidateAddress, void *ptr,
               uint32_t size,
-              uint32_t alignMask,
-              int32_t errorCode,
-              void *minAddr,
-              void *maxAddr,
+              uint32_t align_mask,
+              int32_t error_code,
+              void *min_addr,
+              void *max_addr,
               const char *name) {
     if (((uint32_t) ptr >= 0x00800000 && (uint32_t) ptr < 0x01000000) || ((uint32_t) ptr & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
         return 0;
     }
 
-    return real_LiValidateAddress(ptr, size, alignMask, errorCode, minAddr, maxAddr, name);
+    return real_LiValidateAddress(ptr, size, align_mask, error_code, min_addr, max_addr, name);
 }
 
 // clang-format off
