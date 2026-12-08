@@ -595,11 +595,11 @@ bool CheckMemExpHeapBlock(MEMExpHeap *heap, MEMExpHeapBlockList *block, uint32_t
     MEMExpHeapBlock *prevBlock = nullptr;
     for (auto *cur = block->head; cur != nullptr; cur = cur->next) {
         if (cur->prev != prevBlock) {
-            DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] \"%s\" prev is invalid. expected %08X actual %08X", listName, prevBlock, cur->prev);
+            DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] \"%s\" prev is invalid. expected %08X actual %08X", listName, reinterpret_cast<uint32_t>(prevBlock), reinterpret_cast<uint32_t>(cur->prev));
             return false;
         }
         if (cur < heap->header.dataStart || cur > heap->header.dataEnd || ((uint32_t) cur + sizeof(MEMExpHeapBlock) + cur->blockSize) > (uint32_t) heap->header.dataEnd) {
-            DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] Block is not inside heap. block: %08X size %d; heap start %08X heap end %08X", cur, sizeof(MEMExpHeapBlock) + cur->blockSize, heap->header.dataStart, heap->header.dataEnd);
+            DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] Block is not inside heap. block: %08X size %d; heap start %08X heap end %08X", reinterpret_cast<uint32_t>(cur), sizeof(MEMExpHeapBlock) + cur->blockSize, reinterpret_cast<uint32_t>(heap->header.dataStart), reinterpret_cast<uint32_t>(heap->header.dataEnd));
             return false;
         }
         if (cur->tag != tag) {
@@ -611,7 +611,7 @@ bool CheckMemExpHeapBlock(MEMExpHeap *heap, MEMExpHeapBlockList *block, uint32_t
         prevBlock    = cur;
     }
     if (prevBlock != block->tail) {
-        DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] \"%s\" tail is unexpected! expected %08X, actual %08X", listName, heap->usedList.tail, prevBlock);
+        DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] \"%s\" tail is unexpected! expected %08X, actual %08X", listName, reinterpret_cast<uint32_t>(heap->usedList.tail), reinterpret_cast<uint32_t>(prevBlock));
         return false;
     }
     return true;
@@ -666,7 +666,7 @@ void MemoryMapping_checkHeaps() {
         }
         auto heapHandle = (MEMHeapHandle) mem_mapping[i].effective_start_address;
         if (!CheckMemExpHeap(reinterpret_cast<MEMExpHeap *>(heapHandle))) {
-            DEBUG_FUNCTION_LINE_ERR("MemoryMapping heap %08X (index %d) is corrupted.", heapHandle, i);
+            DEBUG_FUNCTION_LINE_ERR("MemoryMapping heap %08X (index %d) is corrupted.", reinterpret_cast<uint32_t>(heapHandle), i);
 #ifdef DEBUG
             OSFatal("MemoryMappingModule: Heap is corrupted");
 #endif
