@@ -4,7 +4,7 @@
 #include <coreinit/memorymap.h>
 #include <coreinit/thread.h>
 
-#include "CThread.h"
+#include "globals.h"
 #include "logger.h"
 #include <coreinit/mutex.h>
 #include <cstring>
@@ -14,13 +14,30 @@
 
 //OSMutex allocMutex;
 
-void runOnAllCores(CThread::Callback callback, void *callbackArg, int32_t iAttr = 0, int32_t iPriority = 16, int32_t iStackSize = 0x8000) {
-    int32_t aff[] = {CThread::eAttributeAffCore2, CThread::eAttributeAffCore1, CThread::eAttributeAffCore0};
-
-    for (int i : aff) {
-        CThread thread(iAttr | i, iPriority, iStackSize, callback, callbackArg);
-        thread.resumeThread();
+// Runs entry(argc, argv) once on every core, one after another (core 2, 1, 0). Thread and stack come from the default
+// heap through the function pointers in globals.h, our own heaps don't exist yet.
+static void RunThreadOnAllCores(OSThreadEntryPointFn entry, int argc, void *argv, uint32_t stack_size) {
+    auto *thread = static_cast<OSThread *>(gMEMAllocFromDefaultHeapExForThreads(sizeof(OSThread), 0x10));
+    auto *stack  = static_cast<uint8_t *>(gMEMAllocFromDefaultHeapExForThreads(stack_size, 0x20));
+    if (thread == nullptr || stack == nullptr) {
+        OSFatal("homebrew_memorymapping: Failed to allocate a thread");
     }
+
+    for (auto affinity : {OS_THREAD_ATTRIB_AFFINITY_CPU2, OS_THREAD_ATTRIB_AFFINITY_CPU1, OS_THREAD_ATTRIB_AFFINITY_CPU0}) {
+        *thread = {};
+        memset(stack, 0, stack_size);
+        if (!OSCreateThread(thread, entry, argc, argv, stack + stack_size, stack_size, 16, affinity)) {
+            OSFatal("homebrew_memorymapping: Failed to create a thread");
+        }
+        OSResumeThread(thread);
+        OSJoinThread(thread, nullptr);
+    }
+
+    // Some games (e.g. Minecraft) expect the default heap to be empty, leave nothing behind.
+    memset(stack, 0, stack_size);
+    gMEMFreeToDefaultHeapForThreads(stack);
+    memset(thread, 0, sizeof(OSThread));
+    gMEMFreeToDefaultHeapForThreads(thread);
 }
 
 void KernelWriteU32(uint32_t addr, uint32_t value) {
@@ -127,46 +144,14 @@ void SetupIBAT4DBAT5OnAllCores() {
     KernelPatchSyscall(0x51, SCSetupIBAT4DBAT5_ADDRESS);
 
     // We want to run this on all 3 cores.
-    {
-        int32_t aff[] = {CThread::eAttributeAffCore2, CThread::eAttributeAffCore1, CThread::eAttributeAffCore0};
-
-        int iStackSize = 0x200;
-
-        //! allocate the thread and stack on the default Cafe OS heap
-        auto *pThread      = (OSThread *) gMEMAllocFromDefaultHeapExForThreads(sizeof(OSThread), 0x10);
-        auto *pThreadStack = (uint8_t *) gMEMAllocFromDefaultHeapExForThreads(iStackSize, 0x20);
-        //! create the thread
-        if (pThread && pThreadStack) {
-            for (int i : aff) {
-                *pThread = {};
-                memset(pThreadStack, 0, iStackSize);
-                OSCreateThread(pThread, reinterpret_cast<OSThreadEntryPointFn>(SC0x51Call_ADDRESS), 0, nullptr, (void *) (pThreadStack + iStackSize), iStackSize, 16, (OSThreadAttributes) i);
-                OSResumeThread(pThread);
-
-                while (OSIsThreadSuspended(pThread)) {
-                    OSResumeThread(pThread);
-                }
-                OSJoinThread(pThread, nullptr);
-            }
-        }
-
-        //! free the thread stack buffer
-        if (pThreadStack) {
-            memset(pThreadStack, 0, iStackSize);
-            gMEMFreeToDefaultHeapForThreads(pThreadStack);
-        }
-        if (pThread) {
-            memset(pThread, 0, sizeof(OSThread));
-            gMEMFreeToDefaultHeapForThreads(pThread);
-        }
-    }
+    RunThreadOnAllCores(reinterpret_cast<OSThreadEntryPointFn>(SC0x51Call_ADDRESS), 0, nullptr, 0x200);
 
     /* repair data */
     KernelWrite(TARGET_ADDRESS_EXECUTABLE_MEM, backupBuffer, sizeof(backupBuffer));
     DCFlushRange((void *) TARGET_ADDRESS_EXECUTABLE_MEM, sizeof(backupBuffer));
 }
 
-void writeKernelNOPs(CThread *thread, void *arg) {
+static int writeKernelNOPs(int /* argc */, void * /* arg */) {
     DEBUG_FUNCTION_LINE_VERBOSE("Writing kernel NOPs on core %d", OSGetThreadAffinity(OSGetCurrentThread()) / 2);
 
     // Patch out any writes to SR
@@ -205,17 +190,20 @@ void writeKernelNOPs(CThread *thread, void *arg) {
     KernelNOPAtPhysicalAddress(0xfff01d54);
     KernelNOPAtPhysicalAddress(0xfff01d60);
     KernelNOPAtPhysicalAddress(0xfff01d64);
+
+    return 0;
 }
 
-void writeSegmentRegister(CThread *thread, void *arg) {
-    auto *table = (sr_table_t *) arg;
+static int writeSegmentRegister(int /* argc */, void *arg) {
+    auto *table = static_cast<sr_table_t *>(arg);
     DEBUG_FUNCTION_LINE_VERBOSE("Writing segment register to core %d", OSGetThreadAffinity(OSGetCurrentThread()) / 2);
 
     DCFlushRange(table, sizeof(sr_table_t));
     KernelWriteSRs(table);
+    return 0;
 }
 
-void readAndPrintSegmentRegister(CThread *thread, void *arg) {
+static int readAndPrintSegmentRegister(int /* argc */, void * /* argv*/) {
     DEBUG_FUNCTION_LINE_VERBOSE("Reading segment register and page table from core %d", OSGetThreadAffinity(OSGetCurrentThread()) / 2);
     sr_table_t srTable;
     memset(&srTable, 0, sizeof(srTable));
@@ -238,6 +226,7 @@ void readAndPrintSegmentRegister(CThread *thread, void *arg) {
     MemoryMapping_printPageTableTranslation(srTable, pageTable);
 
     DEBUG_FUNCTION_LINE_VERBOSE("-----------------------------");
+    return 0;
 }
 
 bool MemoryMapping_isMemoryMapped() {
@@ -489,9 +478,9 @@ void MemoryMapping_setupMemoryMapping() {
 
     // Override all writes to SR8 with nops.
     // Override some memory region checks inside the kernel
-    runOnAllCores(writeKernelNOPs, nullptr);
+    RunThreadOnAllCores(writeKernelNOPs, 0, nullptr, 0x8000);
 
-    //runOnAllCores(readAndPrintSegmentRegister,nullptr,0,16,0x80000);
+    // RunThreadOnAllCores(readAndPrintSegmentRegister, 0, nullptr, 0x80000);
 
     sr_table_t srTableCpy;
 
@@ -530,7 +519,7 @@ void MemoryMapping_setupMemoryMapping() {
     //
     //writeSegmentRegister(nullptr, &srTableCpy);
 
-    runOnAllCores(writeSegmentRegister, &srTableCpy);
+    RunThreadOnAllCores(writeSegmentRegister, 1, &srTableCpy, 0x8000);
 
     MemoryMapping_memoryMappingForRegions(mem_mapping, srTableCpy, pageTableCpy);
 
@@ -544,7 +533,7 @@ void MemoryMapping_setupMemoryMapping() {
 
     //printPageTableTranslation(srTableCpy,pageTableCpy);
 
-    //runOnAllCores(readAndPrintSegmentRegister,nullptr,0,16,0x80000);
+    // RunThreadOnAllCores(readAndPrintSegmentRegister,0, nullptr, 0x80000);
 
     //searchEmptyMemoryRegions();
 
