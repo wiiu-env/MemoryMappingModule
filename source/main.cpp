@@ -1,4 +1,4 @@
-#include "function_replacements.h"
+#include "function_patches.h"
 #include "globals.h"
 #include "logger.h"
 #include "memory_mapping.h"

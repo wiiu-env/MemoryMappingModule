@@ -1,4 +1,4 @@
-#include "function_replacements.h"
+#include "function_patches.h"
 #include "memory_mapping.h"
 #include <coreinit/memheap.h>
 
