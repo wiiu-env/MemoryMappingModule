@@ -11,8 +11,18 @@
 #include <coreinit/thread.h>
 
 #include <cstring>
+#include <span>
+#include <vector>
 
 namespace {
+    // Active regions we can use for memory mapping
+    std::array<MappedRegion, MAPPED_REGION_COUNT> active_regions_storage{};
+    size_t active_region_count = 0;
+
+    std::span<const MappedRegion> ActiveRegions() {
+        return {active_regions_storage.data(), active_region_count};
+    }
+
     // ---- Running code on all three cores ----
 
     // Runs entry(argc, argv) once on every core, one after another (core 2, 1, 0). Thread and stack come from the default
@@ -305,7 +315,7 @@ namespace {
         uint32_t alloc_size = align_abs > 0 ? (size + align_abs - 1) & ~(align_abs - 1) : size;
 
         void *result = nullptr;
-        for (const auto &region : MAPPED_REGIONS) {
+        for (const auto &region : ActiveRegions()) {
             if (video_only && !region.is_video) {
                 continue;
             }
@@ -323,6 +333,24 @@ namespace {
         return reinterpret_cast<FindHeapContainingBlockFn>(0x101C400 + 0x2f2d8)(list, block);
     }
 } // namespace
+
+size_t MemoryMapping_SetActiveRegions(const MappedRegionMask claimed) {
+    active_regions_storage = {};
+    active_region_count    = 0;
+
+    for (size_t i = 0; i < MAPPED_REGION_COUNT; i++) {
+        const auto &candidate = MAPPED_REGIONS_CANDIDATES[i];
+        if (claimed.test(i)) {
+            active_regions_storage[active_region_count++] = candidate;
+        } else {
+            DEBUG_FUNCTION_LINE_WARN("Not using memory region %zu: %08X-%08X (phys %08X-%08X)",
+                                     i,
+                                     candidate.effective.start, candidate.effective.end,
+                                     candidate.physical.start, candidate.physical.end);
+        }
+    }
+    return active_region_count;
+}
 
 void MemoryMapping_SetupMemoryMapping() {
     // We need to make sure that with have full access to the BAT_REGION_EFFECTIVE.start-BAT_REGION_EFFECTIVE.end region on all 3 cores.
@@ -350,7 +378,7 @@ void MemoryMapping_SetupMemoryMapping() {
     DEBUG_FUNCTION_LINE_VERBOSE("Setting SR[%d] to %08X", MEMORY_START_BASE >> 28, SEGMENT_UNIQUE_ID);
     RunThreadOnAllCores(WriteSegmentRegisters, 1, &sr_table, 0x8000);
 
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         DEBUG_FUNCTION_LINE_VERBOSE("Mapping %08X-%08X => %08X-%08X", region.effective.start, region.effective.end, region.physical.start, region.physical.end);
         if (!MapRegion(region, sr_table, page_table)) {
             DEBUG_FUNCTION_LINE_ERR("Failed to map %08X-%08X", region.effective.start, region.effective.end);
@@ -367,7 +395,7 @@ void MemoryMapping_SetupMemoryMapping() {
 }
 
 void MemoryMapping_CreateHeaps() {
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         auto *address = (void *) region.effective.start;
         uint32_t size = region.effective.end - region.effective.start;
 
@@ -381,7 +409,7 @@ void MemoryMapping_CreateHeaps() {
 }
 
 void MemoryMapping_CheckHeaps() {
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         if (!CheckMemExpHeap((MEMExpHeap *) region.effective.start)) {
             DEBUG_FUNCTION_LINE_ERR("MemoryMapping heap %08X is corrupted.", region.effective.start);
 #ifdef DEBUG
@@ -403,7 +431,7 @@ void MemoryMapping_Free(void *ptr) {
     if (ptr == nullptr) {
         return;
     }
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         if (region.containsEffective((uint32_t) ptr)) {
             MEMFreeToExpHeap((MEMHeapHandle) region.effective.start, ptr);
             break;
@@ -413,7 +441,7 @@ void MemoryMapping_Free(void *ptr) {
 }
 
 MEMHeapHandle MemoryMapping_FindContainHeap(void *block) {
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         auto *heap = (MEMExpHeap *) region.effective.start;
         if (block >= heap->header.dataStart && block < heap->header.dataEnd) {
 #pragma GCC diagnostic push
@@ -430,7 +458,7 @@ uint32_t MemoryMapping_EffectiveToPhysical(uint32_t address) {
     if (address >= BAT_REGION_EFFECTIVE.start && address < BAT_REGION_EFFECTIVE.end) {
         return address - BAT_REGION_EFFECTIVE.start + BAT_REGION_PHYSICAL.start;
     }
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         if (region.containsEffective(address)) {
             return address - region.effective.start + region.physical.start;
         }
@@ -442,7 +470,7 @@ uint32_t MemoryMapping_PhysicalToEffective(const uint32_t address) {
     if (address >= BAT_REGION_PHYSICAL.start && address < BAT_REGION_PHYSICAL.end) {
         return address - BAT_REGION_PHYSICAL.start + BAT_REGION_EFFECTIVE.start;
     }
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         if (address >= region.physical.start && address < region.physical.end) {
             return address - region.physical.start + region.effective.start;
         }
@@ -456,7 +484,7 @@ uint32_t MemoryMapping_GetAllocatableSize() {
 
 uint32_t MemoryMapping_GetAllocatableSizeEx(uint32_t align) {
     uint32_t res = 0;
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         uint32_t curRes = MEMGetAllocatableSizeForExpHeapEx((MEMHeapHandle) region.effective.start, align);
         DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetAllocatableSizeForExpHeapEx: %d KiB", region.effective.start, curRes / 1024);
         if (curRes > res) {
@@ -468,7 +496,7 @@ uint32_t MemoryMapping_GetAllocatableSizeEx(uint32_t align) {
 
 uint32_t MemoryMapping_GetFreeSpace() {
     uint32_t res = 0;
-    for (const auto &region : MAPPED_REGIONS) {
+    for (const auto &region : ActiveRegions()) {
         uint32_t curRes = MEMGetTotalFreeSizeForExpHeap((MEMHeapHandle) region.effective.start);
         DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetTotalFreeSizeForExpHeap: %d KiB", region.effective.start, curRes / 1024);
         res += curRes;

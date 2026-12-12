@@ -1,3 +1,4 @@
+#include "claim_memory/heap_claims.h"
 #include "function_patches.h"
 #include "globals.h"
 #include "logger.h"
@@ -59,6 +60,18 @@ WUMS_INITIALIZE(args) {
 #endif
 
     UpdateFunctionPointer();
+
+    // Mark the memory we map as allocated in the heaps that own it (HOME Menu, root.rpx, error process, loader) and map
+    // only what could be claimed. The BAT region is set up before this module runs and needed for code
+    // execution, it stays mapped either way.
+    const auto claims = MemoryMapping_ClaimHeaps();
+    if (!claims.bat) {
+        DEBUG_FUNCTION_LINE_ERR("The BAT region %08X-%08X could not be claimed in the root.rpx heap; it stays mapped", BAT_REGION_PHYSICAL.start, BAT_REGION_PHYSICAL.end);
+    }
+    if (MemoryMapping_SetActiveRegions(claims.regions) == 0) {
+        OSFatal("homebrew_memorymapping: none of the memory regions could be claimed.\n"
+                "The HOME Menu or the system version is not supported.");
+    }
 
     MemoryMapping_SetupMemoryMapping();
     MemoryMapping_CreateHeaps();

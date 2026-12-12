@@ -21,7 +21,7 @@ WUT_ROOT := $(DEVKITPRO)/wut
 #-------------------------------------------------------------------------------
 TARGET		:=	MemoryMappingModule
 BUILD		:=	build
-SOURCES		:=	source
+SOURCES		:=	source source/claim_memory
 DATA		:=	data
 INCLUDES	:=	source
 
