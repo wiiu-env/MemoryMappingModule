@@ -3,18 +3,32 @@
 #include <coreinit/memheap.h>
 
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
+
+// Each physical region names the heap it is taken from; MemoryMapping_ClaimHeaps (heap_claims.cpp) marks
+// it as allocated there before it is mapped, using exactly these values. The effective addresses of the
+// heaps follow from the sizes. Owners measured on 5.5.x, the processes are loaded once at boot and stay resident.
 
 constexpr uint32_t SEGMENT_UNIQUE_ID = 0x00AABBCC; // VSID of SR8. Chosen arbitrary.
 constexpr uint32_t PAGE_INDEX_SHIFT  = 32 - 15;    // 128 KB pages (Cafe OS runs the MMU in large page mode)
 constexpr uint32_t PAGE_INDEX_MASK   = (1 << (28 - PAGE_INDEX_SHIFT)) - 1;
 constexpr uint32_t PAGE_SIZE         = 1 << PAGE_INDEX_SHIFT;
 
+enum class MemoryOwner {
+    HomeMenuCodeHeap,     // loader code heap (TinyHeap) of the HOME Menu process, top of its partition
+    HomeMenuHeap,         // free tail of the default MEMExpHeap of the HOME Menu
+    HomeMenuSeadRemain,   // sead::ExpHeap "Remain" of the HOME Menu (child of its sead RootHeap, a used block of the HOME Menu heap)
+    RootHeap,             // free tail of the default MEMExpHeap of root.rpx
+    LoaderSharedReadHeap, // free block of the loader's shared read heap (TinyHeap); reachable by the GPU
+};
+
 template<typename>
 struct AddressRange {
     uint32_t start;
     uint32_t end;
+    MemoryOwner owner;
 
     [[nodiscard]] constexpr uint32_t size() const { return end - start; }
     [[nodiscard]] constexpr bool contains(uint32_t address) const { return address >= start && address < end; }
@@ -25,7 +39,7 @@ using PhysicalRegion  = AddressRange<struct PhysicalTag>;
 
 // IBAT4/DBAT5 map BAT_REGION_EFFECTIVE to BAT_REGION_PHYSICAL on all cores.
 constexpr uint32_t BAT_REGION_EFFECTIVE_START  = 0x00800000;
-constexpr PhysicalRegion BAT_REGION_PHYSICAL   = {0x30800000, 0x31000000}; // 8 MB
+constexpr PhysicalRegion BAT_REGION_PHYSICAL   = {0x30800000, 0x31000000, MemoryOwner::RootHeap}; // 8 MB
 constexpr EffectiveRegion BAT_REGION_EFFECTIVE = {BAT_REGION_EFFECTIVE_START, BAT_REGION_EFFECTIVE_START + BAT_REGION_PHYSICAL.size()};
 // BATU: BEPI | BL | Vs | Vp. BATL: BRPN | WIMG 0010 | PP 2 (read/write).
 constexpr uint32_t BAT_UPPER = BAT_REGION_EFFECTIVE.start | (((BAT_REGION_PHYSICAL.size() >> 17) - 1) << 2) | 0x3;
@@ -34,16 +48,16 @@ constexpr uint32_t BAT_LOWER = BAT_REGION_PHYSICAL.start | (0x2 << 3) | 0x2;
 // Heaps mapped one after another from MEMORY_START_BASE. Every heap is one physical region, so a
 // buffer allocated from it is physically contiguous (needed for IPC/DMA).
 constexpr PhysicalRegion HEAP_REGIONS[] = {
-        {0x2E8C0000, 0x2FF80000}, // heap 1, 23296 kB
-        {0x31000000, 0x31E20000}, // heap 2, 14464 kB
-        {0x2D8E0000, 0x2E000000}, // heap 3, 7296 kB
-        {0x2D3C0000, 0x2D880000}, // heap 4, 4864 kB
+        {0x2E8C0000, 0x2FF80000, MemoryOwner::HomeMenuCodeHeap},   // heap 1, 23296 kB
+        {0x31000000, 0x31E20000, MemoryOwner::RootHeap},           // heap 2, 14464 kB
+        {0x2D8E0000, 0x2DFA0000, MemoryOwner::HomeMenuHeap},       // heap 3, 6912 kB
+        {0x2D3C0000, 0x2D880000, MemoryOwner::HomeMenuSeadRemain}, // heap 4, 4864 kB
 };
 constexpr size_t HEAP_COUNT = std::size(HEAP_REGIONS);
 
 // The GPU can't reach 0x28000000-0x32000000, so video memory comes from the loader's shared read heap
 // (tracking at 0xFA000000 + 0x18 + 0x830).
-constexpr PhysicalRegion VIDEO_REGION = {0x1A020000, 0x1AE80000}; // 14720 kB
+constexpr PhysicalRegion VIDEO_REGION = {0x1A020000, 0x1AE80000, MemoryOwner::LoaderSharedReadHeap}; // 14720 kB
 
 constexpr uint32_t MEMORY_START_BASE       = 0x80000000; // SR8, unused by Cafe OS
 constexpr uint32_t MEMORY_START_VIDEO_BASE = MEMORY_START_BASE + 0x08000000;
@@ -59,7 +73,14 @@ struct MappedRegion {
 
 constexpr size_t MAPPED_REGION_COUNT = HEAP_COUNT + 1; // the heaps, then the video region
 
-constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MakeMappedRegions() {
+using MappedRegionMask = std::bitset<MAPPED_REGION_COUNT>;
+
+struct ClaimedRegions {
+    bool bat = false;
+    MappedRegionMask regions{};
+};
+
+constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MakeMappedRegionsCandidates() {
     std::array<MappedRegion, MAPPED_REGION_COUNT> regions = {};
     uint32_t ea                                           = MEMORY_START_BASE;
     for (size_t i = 0; i < HEAP_COUNT; i++) {
@@ -71,7 +92,7 @@ constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MakeMappedRegions() {
 }
 
 // Sorted by effective address.
-constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MAPPED_REGIONS = MakeMappedRegions();
+constexpr std::array<MappedRegion, MAPPED_REGION_COUNT> MAPPED_REGIONS_CANDIDATES = MakeMappedRegionsCandidates();
 
 namespace MemoryMappingChecks {
     template<typename Tag>
@@ -89,7 +110,7 @@ namespace MemoryMappingChecks {
     constexpr std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> AllRegions(AddressRange<Tag> MappedRegion::*side, const AddressRange<Tag> &bat) {
         std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> all = {};
         for (size_t i = 0; i < MAPPED_REGION_COUNT; i++) {
-            all[i] = MAPPED_REGIONS[i].*side;
+            all[i] = MAPPED_REGIONS_CANDIDATES[i].*side;
         }
         all[MAPPED_REGION_COUNT] = bat;
         return all;
@@ -118,9 +139,11 @@ static_assert(MemoryMappingChecks::AllValidAndDisjoint(MemoryMappingChecks::AllR
 
 static_assert((BAT_REGION_PHYSICAL.size() & (BAT_REGION_PHYSICAL.size() - 1)) == 0 && BAT_REGION_PHYSICAL.size() >= 0x20000, "BAT size must be a power of two >= 128 KB");
 static_assert((BAT_REGION_PHYSICAL.start % BAT_REGION_PHYSICAL.size()) == 0 && (BAT_REGION_EFFECTIVE_START % BAT_REGION_PHYSICAL.size()) == 0, "BAT must be aligned to its size");
-static_assert(MAPPED_REGIONS[HEAP_COUNT].effective.end <= MEMORY_START_BASE + 0x10000000, "video area leaves segment 8");
+static_assert(MAPPED_REGIONS_CANDIDATES[HEAP_COUNT].effective.end <= MEMORY_START_BASE + 0x10000000, "video area leaves segment 8");
 
-// Sets up the BAT, segment register 8 and the page table entries of all regions.
+size_t MemoryMapping_SetActiveRegions(MappedRegionMask claimed);
+
+// Sets up the BAT, segment register 8 and the page table entries of the active regions.
 void MemoryMapping_SetupMemoryMapping();
 
 void MemoryMapping_CreateHeaps();

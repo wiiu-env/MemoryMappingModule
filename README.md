@@ -4,6 +4,24 @@
 1. Copy the file `MemoryMappingModule.wms` into `sd:/wiiu/environments/[ENVIRONMENT]/modules`.  
 2. Requires the [WUMSLoader](https://github.com/wiiu-env/WUMSLoader) in `sd:/wiiu/environments/[ENVIRONMENT]/modules/setup`.
 
+## Memory regions
+
+The module maps physical memory that belongs to other processes, but is free in their heaps. Before a region is used, it is
+claimed: the module edits the bookkeeping of the heap that owns it, so the owner never uses this memory itself. A region that
+can't be claimed is not used. If the BAT region can't be claimed, the module stops with an error.
+
+| Region | Physical address | Size | Owner |
+|--------|------------------|------|-------|
+| BAT (0x00800000) | 0x30800000-0x31000000 | 8192 KiB | root.rpx, default heap |
+| Heap 1 | 0x2E8C0000-0x2FF80000 | 23296 KiB | HOME Menu, code heap of the loader |
+| Heap 2 | 0x31000000-0x31E20000 | 14464 KiB | root.rpx, default heap |
+| Heap 3 | 0x2D8E0000-0x2DFA0000 | 6912 KiB | HOME Menu, default heap |
+| Heap 4 | 0x2D3C0000-0x2D880000 | 4864 KiB | HOME Menu, sead heap "Remain" |
+| Video | 0x1A020000-0x1AE80000 | 14720 KiB | loader, shared read heap |
+
+The regions are defined in `source/memory_mapping.h`, the claiming is explained in `source/claim_memory/heap_claims.cpp`.
+Claims are never undone: after changing the bounds of a region, reboot the console.
+
 ## Buildflags
 
 ### Logging
