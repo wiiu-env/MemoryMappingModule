@@ -28,14 +28,19 @@ template<typename>
 struct AddressRange {
     uint32_t start;
     uint32_t end;
-    MemoryOwner owner;
 
     [[nodiscard]] constexpr uint32_t size() const { return end - start; }
-    [[nodiscard]] constexpr bool contains(uint32_t address) const { return address >= start && address < end; }
+    [[nodiscard]] constexpr bool contains(const uint32_t address) const { return address >= start && address < end; }
+    [[nodiscard]] constexpr bool contains(const uint32_t range_start, const uint32_t range_end) const { return range_start >= start && range_end <= end; }
+};
+
+template<typename T>
+struct AddressRangeWithOwner : AddressRange<T> {
+    MemoryOwner owner;
 };
 
 using EffectiveRegion = AddressRange<struct EffectiveTag>;
-using PhysicalRegion  = AddressRange<struct PhysicalTag>;
+using PhysicalRegion  = AddressRangeWithOwner<struct PhysicalTag>;
 
 // IBAT4/DBAT5 map BAT_REGION_EFFECTIVE to BAT_REGION_PHYSICAL on all cores.
 constexpr uint32_t BAT_REGION_EFFECTIVE_START  = 0x00800000;
@@ -106,8 +111,8 @@ namespace MemoryMappingChecks {
     }
 
     // All mapped regions plus the BAT region, either the physical or the effective side.
-    template<typename Tag>
-    constexpr std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> AllRegions(AddressRange<Tag> MappedRegion::*side, const AddressRange<Tag> &bat) {
+    template<typename Range, typename Tag>
+    constexpr std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> AllRegions(Range MappedRegion::*side, const AddressRange<Tag> &bat) {
         std::array<AddressRange<Tag>, MAPPED_REGION_COUNT + 1> all = {};
         for (size_t i = 0; i < MAPPED_REGION_COUNT; i++) {
             all[i] = MAPPED_REGIONS_CANDIDATES[i].*side;
@@ -162,6 +167,13 @@ MEMHeapHandle MemoryMapping_FindContainHeap(void *block);
 uint32_t MemoryMapping_EffectiveToPhysical(uint32_t address);
 
 uint32_t MemoryMapping_PhysicalToEffective(uint32_t address);
+
+// True if [address, address + size) is mapped by this module: inside the BAT region, or inside the active regions
+// without a gap (adjacent regions are contiguous in EA, not in PA).
+bool MemoryMapping_IsMappedEffectiveRange(uint32_t address, uint32_t size);
+
+// True if [address, address + size) lies within ONE physical region of this module.
+bool MemoryMapping_IsMappedPhysicalRange(uint32_t address, uint32_t size);
 
 // Debug
 

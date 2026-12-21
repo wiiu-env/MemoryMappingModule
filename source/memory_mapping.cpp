@@ -478,6 +478,52 @@ uint32_t MemoryMapping_PhysicalToEffective(const uint32_t address) {
     return 0;
 }
 
+bool MemoryMapping_IsMappedEffectiveRange(uint32_t address, uint32_t size) {
+    if (size == 0) {
+        size = 1;
+    }
+    const uint32_t end = address + size; // exclusive
+    if (end <= address) {
+        return false; // wraps around
+    }
+    if (BAT_REGION_EFFECTIVE.contains(address, end)) {
+        return true;
+    }
+
+    // The active regions are sorted by effective address. A range may continue into the next region only if that
+    // one starts exactly where the current one ends (a region that is not mapped leaves a hole).
+    uint32_t cur = address;
+    for (const auto &region : ActiveRegions()) {
+        if (!region.effective.contains(cur)) {
+            continue;
+        }
+        if (end <= region.effective.end) {
+            return true;
+        }
+        cur = region.effective.end;
+    }
+    return false;
+}
+
+bool MemoryMapping_IsMappedPhysicalRange(uint32_t address, uint32_t size) {
+    if (size == 0) {
+        size = 1;
+    }
+    const uint32_t end = address + size; // exclusive
+    if (end <= address) {
+        return false; // wraps around
+    }
+    if (BAT_REGION_PHYSICAL.contains(address, end)) {
+        return true;
+    }
+    for (const auto &region : ActiveRegions()) {
+        if (region.physical.contains(address, end)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 uint32_t MemoryMapping_GetAllocatableSize() {
     return MemoryMapping_GetAllocatableSizeEx(4);
 }

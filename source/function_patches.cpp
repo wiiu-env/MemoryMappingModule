@@ -3,16 +3,16 @@
 #include <coreinit/memheap.h>
 
 DECL_FUNCTION(uint32_t, KiEffectiveToPhysical, uint32_t address_space, uint32_t virtual_address) {
-    uint32_t result = real_KiEffectiveToPhysical(address_space, virtual_address);
+    const uint32_t result = real_KiEffectiveToPhysical(address_space, virtual_address);
     if (result == 0) {
         return MemoryMapping_EffectiveToPhysical(virtual_address);
     }
     return result;
 }
 
-
+// The kernel checks the whole range [address, address + size) against the core's data area, so do we.
 DECL_FUNCTION(int32_t, KiValidateUserDataRange, uint32_t address, uint32_t size) {
-    if ((address >= 0x00800000 && address < 0x01000000) || (address & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
+    if (MemoryMapping_IsMappedEffectiveRange(address, size)) {
         return 1;
     }
 
@@ -20,15 +20,16 @@ DECL_FUNCTION(int32_t, KiValidateUserDataRange, uint32_t address, uint32_t size)
 }
 
 DECL_FUNCTION(int32_t, KiValidateUserCodeRange, uint32_t address, uint32_t size) {
-    if ((address >= 0x00800000 && address < 0x01000000) || (address & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
+    if (MemoryMapping_IsMappedEffectiveRange(address, size)) {
         return 1;
     }
 
     return real_KiValidateUserCodeRange(address, size);
 }
 
+// Loader: max_data_size is the size of the data area, not of the buffer; the original checks only the start address.
 DECL_FUNCTION(int32_t, sCheckDataRange, uint32_t address, uint32_t max_data_size) {
-    if ((address >= 0x00800000 && address < 0x01000000) || (address & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
+    if (MemoryMapping_IsMappedEffectiveRange(address, 1)) {
         return 1;
     }
 
@@ -36,7 +37,7 @@ DECL_FUNCTION(int32_t, sCheckDataRange, uint32_t address, uint32_t max_data_size
 }
 
 DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveCached, uint32_t address_space, uint32_t physical_address) {
-    uint32_t result = real_KiPhysicalToEffectiveCached(address_space, physical_address);
+    const uint32_t result = real_KiPhysicalToEffectiveCached(address_space, physical_address);
     if (result == 0) {
         return MemoryMapping_PhysicalToEffective(physical_address);
     }
@@ -44,17 +45,19 @@ DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveCached, uint32_t address_space, uin
 }
 
 DECL_FUNCTION(uint32_t, KiPhysicalToEffectiveUncached, uint32_t address_space, uint32_t physical_address) {
-    uint32_t result = real_KiPhysicalToEffectiveUncached(address_space, physical_address);
+    const uint32_t result = real_KiPhysicalToEffectiveUncached(address_space, physical_address);
     if (result == 0) {
         return MemoryMapping_PhysicalToEffective(physical_address);
     }
     return result;
 }
 
+// The IPC driver translates every buffer (ioctl in/out, each ioctlv vector, the vector array) with
+// KiEffectiveToPhysical from its start address and then validates (physical address, size) here.
+// The buffer must stay inside one physical region.
 DECL_FUNCTION(uint32_t, IPCKDriver_ValidatePhysicalAddress, uint32_t request, uint32_t physical_address, uint32_t size) {
-    uint32_t result = MemoryMapping_PhysicalToEffective(physical_address) > 0;
-    if (result) {
-        return result;
+    if (MemoryMapping_IsMappedPhysicalRange(physical_address, size)) {
+        return 1;
     }
 
     return real_IPCKDriver_ValidatePhysicalAddress(request, physical_address, size);
@@ -63,30 +66,30 @@ DECL_FUNCTION(uint32_t, IPCKDriver_ValidatePhysicalAddress, uint32_t request, ui
 DECL_FUNCTION(uint32_t, KiIsEffectiveRangeValid, uint32_t address_space, uint32_t virtual_address, uint32_t size) {
     uint32_t result = real_KiIsEffectiveRangeValid(address_space, virtual_address, size);
     if (result == 0) {
-        result = MemoryMapping_EffectiveToPhysical(virtual_address) > 0;
+        result = MemoryMapping_IsMappedEffectiveRange(virtual_address, size);
     }
     return result;
 }
 
 // clang-format off
-#define k_memcpy ((void(*)(void *, void *, uint32_t))(0xfff09e44))
+#define k_memcpy ((void (*)(void *, void *, uint32_t))(0xfff09e44))
 // clang-format on
 
-DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *src, uint32_t size, void *dst, bool is_read) {
-    if (real_KiGetOrPutUserData(src, size, dst, is_read)) {
+// user_buffer is the user side for both directions: read copies user_buffer -> kernel_buffer, write copies
+// kernel_buffer -> user_buffer. The whole user range must be mapped, the copy runs in kernel mode.
+DECL_FUNCTION(uint32_t, KiGetOrPutUserData, void *user_buffer, uint32_t size, void *kernel_buffer, bool is_read) {
+    if (real_KiGetOrPutUserData(user_buffer, size, kernel_buffer, is_read)) {
         return 1;
     }
 
-    // check if the src (src is the destication for writes) buffer is valid
-    if (MemoryMapping_EffectiveToPhysical((uint32_t) src) == 0) {
+    if (!MemoryMapping_IsMappedEffectiveRange((uint32_t) user_buffer, size)) {
         return 0;
     }
 
     if (is_read) {
-        k_memcpy(dst, src, size);
-    } else if (!is_read && MemoryMapping_EffectiveToPhysical((uint32_t) src) > 0) {
-        // src and dst are swapped here
-        k_memcpy(src, dst, size);
+        k_memcpy(kernel_buffer, user_buffer, size);
+    } else {
+        k_memcpy(user_buffer, kernel_buffer, size);
     }
     return 1;
 }
@@ -107,7 +110,9 @@ DECL_FUNCTION(int32_t, LiValidateAddress, void *ptr,
               void *min_addr,
               void *max_addr,
               const char *name) {
-    if (((uint32_t) ptr >= 0x00800000 && (uint32_t) ptr < 0x01000000) || ((uint32_t) ptr & 0xF0000000) == (MEMORY_START_BASE & 0xF0000000)) {
+    // Returns 0 if valid, else error_code. The original also checks the alignment; a misaligned pointer or a
+    // range that leaves our mapping goes to the original, which rejects it.
+    if ((align_mask == 0 || ((uint32_t) ptr & align_mask) == 0) && MemoryMapping_IsMappedEffectiveRange((uint32_t) ptr, size)) {
         return 0;
     }
 
