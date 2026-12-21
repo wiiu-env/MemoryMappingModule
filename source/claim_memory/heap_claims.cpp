@@ -63,7 +63,7 @@ namespace {
         for (const auto &region : mapped_regions) {
             include_if_owned(region.physical);
         }
-        return {start, end, owner};
+        return {{start, end}, owner};
     }
 
     // Claims `region` from its owner. For a MEMExpHeap, the first call claims all regions of the owner at once (see
