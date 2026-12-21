@@ -11,10 +11,11 @@
 // it as allocated there before it is mapped, using exactly these values. The effective addresses of the
 // heaps follow from the sizes. Owners measured on 5.5.x, the processes are loaded once at boot and stay resident.
 
-constexpr uint32_t SEGMENT_UNIQUE_ID = 0x00AABBCC; // VSID of SR8. Chosen arbitrary.
-constexpr uint32_t PAGE_INDEX_SHIFT  = 32 - 15;    // 128 KB pages (Cafe OS runs the MMU in large page mode)
-constexpr uint32_t PAGE_INDEX_MASK   = (1 << (28 - PAGE_INDEX_SHIFT)) - 1;
-constexpr uint32_t PAGE_SIZE         = 1 << PAGE_INDEX_SHIFT;
+constexpr uint32_t SEGMENT_UNIQUE_ID       = 0x00AABBCC; // VSID of SR8. Chosen arbitrary.
+constexpr uint32_t PAGE_INDEX_SHIFT        = 32 - 15;    // 128 KB pages (Cafe OS runs the MMU in large page mode)
+constexpr uint32_t PAGE_INDEX_MASK         = (1 << (28 - PAGE_INDEX_SHIFT)) - 1;
+constexpr uint32_t PAGE_SIZE               = 1 << PAGE_INDEX_SHIFT;
+constexpr uint32_t MEMORY_MAPPING_PTE_SLOT = 7; // Almost never used by the kernel, see PrimaryPageTableEntryAddress.
 
 enum class MemoryOwner {
     HomeMenuCodeHeap,     // loader code heap (TinyHeap) of the HOME Menu process, top of its partition
@@ -148,8 +149,9 @@ static_assert(MAPPED_REGIONS_CANDIDATES[HEAP_COUNT].effective.end <= MEMORY_STAR
 
 size_t MemoryMapping_SetActiveRegions(MappedRegionMask claimed);
 
-// Sets up the BAT, segment register 8 and the page table entries of the active regions.
-void MemoryMapping_SetupMemoryMapping();
+// Sets up the BAT, segment register 8 and the page table entries of the active regions. A region that can't
+// be mapped is logged and dropped from the active regions. Returns the number of mapped regions.
+size_t MemoryMapping_SetupMemoryMapping();
 
 void MemoryMapping_CreateHeaps();
 

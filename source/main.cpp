@@ -73,7 +73,9 @@ WUMS_INITIALIZE(args) {
                 "The HOME Menu or the system version is not supported.");
     }
 
-    MemoryMapping_SetupMemoryMapping();
+    if (MemoryMapping_SetupMemoryMapping() == 0) {
+        OSFatal("homebrew_memorymapping: none of the memory regions could be mapped.");
+    }
     MemoryMapping_CreateHeaps();
 
     /* We can not use FunctionPatcher_InitLibrary here because OSDynLoadAcquire is not patched yet.
