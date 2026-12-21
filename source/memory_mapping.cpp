@@ -1,6 +1,8 @@
 #include "memory_mapping.h"
 #include "globals.h"
 #include "logger.h"
+#include "supervisor.h"
+#include "thread_utils.h"
 
 #include <kernel/kernel.h>
 
@@ -10,9 +12,9 @@
 #include <coreinit/memorymap.h>
 #include <coreinit/thread.h>
 
+#include <array>
 #include <cstring>
 #include <span>
-#include <vector>
 
 namespace {
     // Active regions we can use for memory mapping
@@ -23,171 +25,42 @@ namespace {
         return {active_regions_storage.data(), active_region_count};
     }
 
-    // ---- Running code on all three cores ----
+    // ---- Kernel patches ----
 
-    // Runs entry(argc, argv) once on every core, one after another (core 2, 1, 0). Thread and stack come from the default
-    // heap through the function pointers in globals.h, our own heaps don't exist yet.
-    void RunThreadOnAllCores(OSThreadEntryPointFn entry, int argc, void *argv, uint32_t stack_size) {
-        auto *thread = static_cast<OSThread *>(gMEMAllocFromDefaultHeapExForThreads(sizeof(OSThread), 0x10));
-        auto *stack  = static_cast<uint8_t *>(gMEMAllocFromDefaultHeapExForThreads(stack_size, 0x20));
-        if (thread == nullptr || stack == nullptr) {
-            OSFatal("homebrew_memorymapping: Failed to allocate a thread");
-        }
-
-        for (auto affinity : {OS_THREAD_ATTRIB_AFFINITY_CPU2, OS_THREAD_ATTRIB_AFFINITY_CPU1, OS_THREAD_ATTRIB_AFFINITY_CPU0}) {
-            *thread = {};
-            memset(stack, 0, stack_size);
-            if (!OSCreateThread(thread, entry, argc, argv, stack + stack_size, stack_size, 16, affinity)) {
-                OSFatal("homebrew_memorymapping: Failed to create a thread");
-            }
-            OSResumeThread(thread);
-            OSJoinThread(thread, nullptr);
-        }
-
-        // Some games (e.g. Minecraft) expect the default heap to be empty, leave nothing behind.
-        memset(stack, 0, stack_size);
-        gMEMFreeToDefaultHeapForThreads(stack);
-        memset(thread, 0, sizeof(OSThread));
-        gMEMFreeToDefaultHeapForThreads(thread);
+    constexpr KernelPatch Nop(uint32_t address) {
+        return {address, 0x60000000};
     }
 
-    // ---- BAT setup ----
-
-    void KernelWriteU32(uint32_t address, uint32_t value) {
-        ICInvalidateRange(&value, 4);
-        DCFlushRange(&value, 4);
-
-        auto dst = (uint32_t) OSEffectiveToPhysical(address);
-        auto src = (uint32_t) OSEffectiveToPhysical((uint32_t) &value);
-
-        KernelCopyData(dst, src, 4);
-
-        DCFlushRange((void *) address, 4);
-        ICInvalidateRange((void *) address, 4);
+    // "b target" at address, relative branch without link.
+    constexpr KernelPatch BranchTo(uint32_t address, uint32_t target) {
+        return {address, 0x48000000 | ((target - address) & 0x03FFFFFC)};
     }
 
-    void KernelWrite(uint32_t address, const void *data, uint32_t length) {
-        // This is a hacky workaround, but currently it only works this way. ("data" is always on the stack, so maybe a problem with mapping values from the JIT area?)
-        // further testing required.
-        for (uint32_t i = 0; i < length; i += 4) {
-            KernelWriteU32(address + i, *(uint32_t *) (((uint32_t) data) + i));
-        }
+    constexpr KernelPatch SkipInstructions(uint32_t address, uint32_t count) {
+        return BranchTo(address, address + count * 4);
     }
 
-    // Sets IBAT4 and DBAT5: BAT_EFFECTIVE_START => BAT_REGION (read/write, user/supervisor), for us and the kernel.
-    //   sync; eieio; isync
-    //   mtspr IBAT4U/IBAT4L (560/561), mtspr DBAT5U/DBAT5L (570/571)
-    //   eieio; isync; blr
-    constexpr uint32_t SETUP_BATS_CODE[] = {
-            0x7c0004ac,
-            0x7c0006ac,
-            0x4c00012c,
-            0x3d400000 | (BAT_UPPER >> 16),    // lis r10, BAT_UPPER@h
-            0x614a0000 | (BAT_UPPER & 0xFFFF), // ori r10, r10, BAT_UPPER@l
-            0x7d508ba6,
-            0x3d200000 | (BAT_LOWER >> 16),    // lis r9, BAT_LOWER@h
-            0x61290000 | (BAT_LOWER & 0xFFFF), // ori r9, r9, BAT_LOWER@l
-            0x7d318ba6,
-            0x7d5a8ba6,
-            0x7d3b8ba6,
-            0x7c0006ac,
-            0x4c00012c,
-            0x4e800020,
+    constexpr uint32_t SR_INDEX = MEMORY_START_BASE >> 28;
+    // The three writes below follow this pattern for SR0 to SR14; SR15 is not supported yet
+    static_assert(SR_INDEX < 15, "the segment register patches only cover SR0 to SR14");
+
+    constexpr KernelPatch KERNEL_PATCHES[] = {
+            // The only three writes of the kernel to our segment register.
+            Nop(0xfff1d734 + 0x4 * SR_INDEX),
+            Nop(SR_INDEX < 7 ? 0xfff1d604 + 0x4 * SR_INDEX : 0xfff1d648 + 0x4 * (SR_INDEX - 7)),
+            Nop(0xffe00618 + 0x4 * SR_INDEX),
+
+            // These functions take an OSContext and panic the app if its 0x320 bytes are neither in the data area of
+            // the process nor in the overlay area. A context in our mapped memory is in neither.
+            // Each check starts with "blt <panic>; bgt cr1, <panic>"; skipping these two skips all of it.
+            SkipInstructions(0xfff01a00, 2), // KiUpdateCoretime 0xFFF019E0 (syscall 0x06 UpdateCoreTime), app panic 0x12
+            SkipInstructions(0xfff01bc4, 2), // fast call 0xA 0xFFF01BA0, sets the current context 0xFFFFFFEC, app panic 0x0F
+            SkipInstructions(0xfff01c44, 2), // fast call 0xB 0xFFF01C20, compares and sets the current context, app panic 0x0F
+            SkipInstructions(0xfff01cfc, 2), // fast call 6 FC06_LoadContext 0xFFF01CE0, app panic 0x14
+            SkipInstructions(0xfff01db0, 2), // fast call 8 0xFFF01D80, switches to a context, app panic 0x17
+            SkipInstructions(0xfff0db24, 2), // KeDeferLoadContext 0xFFF0DB00 (syscall 0x44), app panic 0x16
+            SkipInstructions(0xfff0dc0c, 2), // KeDeferYieldCore 0xFFF0DBE0 (syscall 0x2C ProcYield), app panic 0x15
     };
-
-    // The code must be executable on all 3 cores; it is copied there and the original content restored afterwards.
-    constexpr uint32_t EXECUTABLE_SCRATCH_ADDRESS = 0x017FF000;
-    constexpr uint32_t SETUP_BATS_ADDRESS         = EXECUTABLE_SCRATCH_ADDRESS;
-
-    // Implementation of syscall 0x51: sets the valid bits of IBAT0/DBAT0, then jumps to SETUP_BATS_CODE.
-    constexpr uint32_t SYSCALL_0x51_CODE[] = {
-            0x7c7082a6,                                 // mfspr r3, 528
-            0x60630003,                                 // ori r3, r3, 0x03
-            0x7c7083a6,                                 // mtspr 528, r3
-            0x7c7282a6,                                 // mfspr r3, 530
-            0x60630003,                                 // ori r3, r3, 0x03
-            0x7c7283a6,                                 // mtspr 530, r3
-            0x7c0006ac,                                 // eieio
-            0x4c00012c,                                 // isync
-            0x3c600000 | (SETUP_BATS_ADDRESS >> 16),    // lis r3, SETUP_BATS_ADDRESS@h
-            0x60630000 | (SETUP_BATS_ADDRESS & 0xFFFF), // ori r3, r3, SETUP_BATS_ADDRESS@l
-            0x7c6903a6,                                 // mtctr r3
-            0x4e800420,                                 // bctr
-    };
-    constexpr uint32_t SYSCALL_0x51_ADDRESS = SETUP_BATS_ADDRESS + sizeof(SETUP_BATS_CODE);
-
-    // Thread entry that calls syscall 0x51.
-    constexpr uint32_t CALL_SYSCALL_0x51_CODE[] = {
-            0x38005100, // li r0, 0x5100
-            0x44000002, // sc
-            0x4e800020, // blr
-    };
-    constexpr uint32_t CALL_SYSCALL_0x51_ADDRESS = SYSCALL_0x51_ADDRESS + sizeof(SYSCALL_0x51_CODE);
-
-    constexpr uint32_t EXECUTABLE_SCRATCH_SIZE = 0x74;
-    static_assert(sizeof(SETUP_BATS_CODE) + sizeof(SYSCALL_0x51_CODE) + sizeof(CALL_SYSCALL_0x51_CODE) <= EXECUTABLE_SCRATCH_SIZE, "Not enough memory in backup buffer");
-
-    void SetupIBAT4DBAT5OnAllCores() {
-        uint8_t backup[EXECUTABLE_SCRATCH_SIZE];
-        KernelWrite((uint32_t) backup, (void *) EXECUTABLE_SCRATCH_ADDRESS, sizeof(backup));
-
-        KernelWrite(SETUP_BATS_ADDRESS, SETUP_BATS_CODE, sizeof(SETUP_BATS_CODE));
-        KernelWrite(SYSCALL_0x51_ADDRESS, SYSCALL_0x51_CODE, sizeof(SYSCALL_0x51_CODE));
-        KernelWrite(CALL_SYSCALL_0x51_ADDRESS, CALL_SYSCALL_0x51_CODE, sizeof(CALL_SYSCALL_0x51_CODE));
-
-        // Use an unused syscall slot.
-        KernelPatchSyscall(0x51, SYSCALL_0x51_ADDRESS);
-
-        RunThreadOnAllCores(reinterpret_cast<OSThreadEntryPointFn>(CALL_SYSCALL_0x51_ADDRESS), 0, nullptr, 0x200);
-
-        KernelWrite(EXECUTABLE_SCRATCH_ADDRESS, backup, sizeof(backup));
-        DCFlushRange((void *) EXECUTABLE_SCRATCH_ADDRESS, sizeof(backup));
-    }
-
-    // ---- Kernel patches and segment registers ----
-
-    int WriteKernelNOPs(int /* argc */, void * /* arg */) {
-        DEBUG_FUNCTION_LINE_VERBOSE("Writing kernel NOPs on core %d", OSGetThreadAffinity(OSGetCurrentThread()) / 2);
-
-        // Patch out any writes to SR
-        constexpr uint32_t sr = MEMORY_START_BASE >> 28;
-        KernelNOPAtPhysicalAddress(0xfff1d734 + 0x4 * sr);
-        if (sr < 7) {
-            KernelNOPAtPhysicalAddress(0xfff1d604 + 0x4 * sr);
-        } else {
-            KernelNOPAtPhysicalAddress(0xfff1d648 + 0x4 * (sr - 7));
-        }
-        KernelNOPAtPhysicalAddress(0xffe00618 + 0x4 * sr);
-
-        // nop out branches to app panic 0x17
-        KernelNOPAtPhysicalAddress(0xfff01db0);
-        KernelNOPAtPhysicalAddress(0xfff01e90);
-        KernelNOPAtPhysicalAddress(0xfff01ea0);
-        KernelNOPAtPhysicalAddress(0xfff01ea4);
-
-        // nop out branches to app panic 0x12
-        KernelNOPAtPhysicalAddress(0xfff01a00);
-        KernelNOPAtPhysicalAddress(0xfff01b68);
-        KernelNOPAtPhysicalAddress(0xfff01b70);
-        KernelNOPAtPhysicalAddress(0xfff01b7c);
-        KernelNOPAtPhysicalAddress(0xfff01b80);
-
-        // nop out branches to app panic 0x16
-        KernelNOPAtPhysicalAddress(0xfff0db24);
-        KernelNOPAtPhysicalAddress(0xfff0dbb4);
-        KernelNOPAtPhysicalAddress(0xfff0dbbc);
-        KernelNOPAtPhysicalAddress(0xfff0dbc8);
-        KernelNOPAtPhysicalAddress(0xfff0dbcc);
-
-        // nop out branches to app panic 0x14
-        KernelNOPAtPhysicalAddress(0xfff01cfc);
-        KernelNOPAtPhysicalAddress(0xfff01d4c);
-        KernelNOPAtPhysicalAddress(0xfff01d54);
-        KernelNOPAtPhysicalAddress(0xfff01d60);
-        KernelNOPAtPhysicalAddress(0xfff01d64);
-
-        return 0;
-    }
 
     int WriteSegmentRegisters(int /* argc */, void *arg) {
         auto *table = (sr_table_t *) arg;
@@ -354,10 +227,10 @@ size_t MemoryMapping_SetActiveRegions(const MappedRegionMask claimed) {
 
 void MemoryMapping_SetupMemoryMapping() {
     // We need to make sure that with have full access to the BAT_REGION_EFFECTIVE.start-BAT_REGION_EFFECTIVE.end region on all 3 cores.
-    SetupIBAT4DBAT5OnAllCores();
+    SetIBAT4DBAT5OnAllCores(BAT_UPPER, BAT_LOWER);
 
-    // Override all writes to SR8 with nops and some memory region checks inside the kernel.
-    RunThreadOnAllCores(WriteKernelNOPs, 0, nullptr, 0x8000);
+    // Patch out the writes to our segment register and the context range checks inside the kernel.
+    WriteKernelInstructions(KERNEL_PATCHES);
 
     // The page table is too big for the stack, work on a copy in the default heap.
     constexpr uint32_t PAGE_TABLE_SIZE = sizeof(uint32_t) * 0x8000;
