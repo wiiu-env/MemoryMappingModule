@@ -1,5 +1,6 @@
 #include "supervisor.h"
 #include "thread_utils.h"
+#include "utils.h"
 
 #include <kernel/kernel.h>
 
@@ -17,15 +18,6 @@ extern "C" void CallSyscall0x51(uint32_t arg0, const void *arg1);
 extern "C" const uint8_t SetBATsSyscall[], SetBATsSyscallEnd[];
 
 namespace {
-    // Does not work for this module's own memory, Cafe OS doesn't know that mapping.
-    uint32_t ToPhysical(const void *ptr) {
-        const uint32_t physical = OSEffectiveToPhysical(reinterpret_cast<uint32_t>(ptr));
-        if (physical == 0) {
-            OSFatal("homebrew_memorymapping: Failed to get a physical address");
-        }
-        return physical;
-    }
-
     constexpr uint32_t MSR_EE = 0x8000; // External Interrupt Enable
     constexpr uint32_t MSR_DR = 0x10;   // Data Relocate
 

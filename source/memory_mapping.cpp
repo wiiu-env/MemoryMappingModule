@@ -3,6 +3,7 @@
 #include "logger.h"
 #include "supervisor.h"
 #include "thread_utils.h"
+#include "utils.h"
 
 #include <kernel/kernel.h>
 
@@ -73,45 +74,81 @@ namespace {
 
     // ---- Page table ----
 
-    // Based on code from dimok. Thanks! PTE format: https://www.nxp.com/docs/en/application-note/AN2794.pdf page 5.
-    // Writes the PTEs of the region into page_table, a copy of the page table.
-    bool MapRegion(const MappedRegion &region, const sr_table_t &sr_table, uint32_t *page_table) {
-        uint32_t htab_mask = sr_table.sdr1 & 0x1FF;
+    // PTE format: https://www.nxp.com/docs/en/application-note/AN2794.pdf page 5.
+    struct PageTableEntry {
+        uint32_t high = 0;
+        uint32_t low  = 0;
 
+        [[nodiscard]] bool empty() const { return high == 0 && low == 0; }
+        bool operator==(const PageTableEntry &) const = default;
+    };
+    static_assert(sizeof(PageTableEntry) == 8);
+
+    constexpr uint32_t PTE_VALID         = 1u << 31;
+    constexpr uint32_t PTE_PRIMARY_HASH  = 0u << 6;
+    constexpr uint32_t PTE_REF_CHANGED   = 0x3u << 7; // R = 1, C = 1
+    constexpr uint32_t PTE_WIMG_COHERENT = 0x2u << 3; // WIMG 0010
+    constexpr uint32_t PTE_PP_READ_WRITE = 0x2u;      // user and supervisor read/write
+
+    PageTableEntry MakePageTableEntry(uint32_t ea, uint32_t pa, uint32_t vsid) {
+        const uint32_t api = (ea >> 22) & 0x3F;
+        const uint32_t rpn = pa >> 12;
+        return {
+                .high = PTE_VALID | (vsid << 7) | PTE_PRIMARY_HASH | api,
+                .low  = (rpn << 12) | PTE_REF_CHANGED | PTE_WIMG_COHERENT | PTE_PP_READ_WRITE,
+        };
+    }
+
+    // Cafe OS only uses the primary PTEG (H = 0), with fixed slots per VSID class, and asserts on collisions. Slots 2-5
+    // also store a free list. Slot 7 is only used for a second process with a codegen area.
+    // Each of our pages has its own primary PTEG, so one slot is enough.
+    uint32_t PrimaryPageTableEntryAddress(uint32_t sdr1, uint32_t vsid, uint32_t ea, uint32_t slot) {
+        const uint32_t htab_pa     = sdr1 & 0xFFFF0000;
+        const uint32_t htab_mask   = sdr1 & 0x1FF;
+        const uint32_t page_index  = (ea >> PAGE_INDEX_SHIFT) & PAGE_INDEX_MASK;
+        const uint32_t hash        = (vsid & 0x7FFFF) ^ page_index;
+        const uint32_t pteg_offset = (((hash >> 10) & htab_mask) << 16) | ((hash & 0x3FF) << 6);
+        return htab_pa + pteg_offset + slot * sizeof(PageTableEntry);
+    }
+
+    PageTableEntry ReadPageTableEntry(uint32_t pte_pa) {
+        WUT_ALIGNAS(32)
+        uint32_t buf[8] = {};
+        DCFlushRange(buf, sizeof(buf));
+        KernelCopyData(ToPhysical(buf), pte_pa, sizeof(PageTableEntry));
+        return {buf[0], buf[1]};
+    }
+
+    void WritePageTableEntry(uint32_t pte_pa, PageTableEntry entry) {
+        WUT_ALIGNAS(32)
+        uint32_t buf[8] = {entry.high, entry.low};
+        DCFlushRange(buf, sizeof(buf));
+        const uint32_t buf_pa = ToPhysical(buf);
+        // Byte 0 holds the valid bit: write it last, so the MMU never sees a half written PTE.
+        KernelCopyData(pte_pa + 1, buf_pa + 1, sizeof(PageTableEntry) - 1);
+        OSMemoryBarrier();
+        KernelCopyData(pte_pa, buf_pa, 1);
+        OSMemoryBarrier();
+    }
+
+    // Based on code from dimok. Thanks!
+    bool MapRegion(const MappedRegion &region, const sr_table_t &sr_table) {
         for (uint32_t offset = 0; offset < region.physical.size(); offset += PAGE_SIZE) {
-            uint32_t ea   = region.effective.start + offset;
-            uint32_t vsid = sr_table.value[ea >> 28] & 0x00FFFFFF;
+            const uint32_t ea   = region.effective.start + offset;
+            const uint32_t vsid = sr_table.value[ea >> 28] & 0x00FFFFFF;
 
-            constexpr uint32_t V    = 1;
-            constexpr uint32_t RC   = 3;
-            constexpr uint32_t WIMG = 0x02;
-            constexpr uint32_t PP   = 0x02;
-            uint32_t rpn            = (region.physical.start + offset) >> 12;
-            uint32_t page_index     = (ea >> PAGE_INDEX_SHIFT) & PAGE_INDEX_MASK;
-            uint32_t api            = (ea >> 22) & 0x3F;
+            const auto entry   = MakePageTableEntry(ea, region.physical.start + offset, vsid);
+            const auto pte_pa  = PrimaryPageTableEntryAddress(sr_table.sdr1, vsid, ea, MEMORY_MAPPING_PTE_SLOT);
+            const auto current = ReadPageTableEntry(pte_pa); // the live page table, the kernel may change it at any time
 
-            uint32_t ptel = (rpn << 12) | (RC << 7) | (WIMG << 3) | PP;
-
-            // Use a free slot (7 down to 1) of the primary PTE group, else of the secondary one (H = 1, hash complemented).
-            uint32_t primary_hash = (vsid & 0x7FFFF) ^ page_index;
-            bool mapped           = false;
-            for (uint32_t h = 0; h < 2 && !mapped; h++) {
-                uint32_t hash        = h == 0 ? primary_hash : ~primary_hash;
-                uint32_t pteg_offset = (((hash >> 10) & htab_mask) << 16) | ((hash & 0x3FF) << 6);
-                for (uint32_t slot = 7; slot > 0; slot--) {
-                    uint32_t index = (pteg_offset + slot * 8) / 4;
-                    if (page_table[index] == 0) {
-                        page_table[index]     = (V << 31) | (vsid << 7) | (h << 6) | api;
-                        page_table[index + 1] = ptel;
-                        mapped                = true;
-                        break;
-                    }
-                }
+            if (current == entry) {
+                continue; // Already mapped (e.g. the module was initialized twice).
             }
-            if (!mapped) {
-                DEBUG_FUNCTION_LINE_ERR("No free PTE for %08X", ea);
+            if (!current.empty()) {
+                DEBUG_FUNCTION_LINE_ERR("PTE slot %d for %08X is taken (%08X %08X)", MEMORY_MAPPING_PTE_SLOT, ea, current.high, current.low);
                 return false;
             }
+            WritePageTableEntry(pte_pa, entry);
         }
         return true;
     }
@@ -225,46 +262,34 @@ size_t MemoryMapping_SetActiveRegions(const MappedRegionMask claimed) {
     return active_region_count;
 }
 
-void MemoryMapping_SetupMemoryMapping() {
+size_t MemoryMapping_SetupMemoryMapping() {
     // We need to make sure that with have full access to the BAT_REGION_EFFECTIVE.start-BAT_REGION_EFFECTIVE.end region on all 3 cores.
     SetIBAT4DBAT5OnAllCores(BAT_UPPER, BAT_LOWER);
 
     // Patch out the writes to our segment register and the context range checks inside the kernel.
     WriteKernelInstructions(KERNEL_PATCHES);
 
-    // The page table is too big for the stack, work on a copy in the default heap.
-    constexpr uint32_t PAGE_TABLE_SIZE = sizeof(uint32_t) * 0x8000;
-    auto *page_table                   = (uint32_t *) gMEMAllocFromDefaultHeapExForThreads(PAGE_TABLE_SIZE, 0x10);
-    if (page_table == nullptr) {
-        OSFatal("homebrew_memorymapping: Failed to allocate memory for the page table");
-    }
-
-    sr_table_t sr_table = {};
-    KernelReadSRs(&sr_table);
-    KernelReadPTE((uint32_t) page_table, PAGE_TABLE_SIZE);
-    DCFlushRange(&sr_table, sizeof(sr_table));
-    DCFlushRange(page_table, PAGE_TABLE_SIZE);
-
     // According to http://wiiubrew.org/wiki/Cafe_OS#Virtual_Memory_Map 0x80000000 is unmapped, so SR8 is unused
     // (it was set to 0x30FFFFFF). Its content (the VSID) was chosen arbitrarily.
+    sr_table_t sr_table = {};
+    KernelReadSRs(&sr_table);
     sr_table.value[MEMORY_START_BASE >> 28] = SEGMENT_UNIQUE_ID;
     DEBUG_FUNCTION_LINE_VERBOSE("Setting SR[%d] to %08X", MEMORY_START_BASE >> 28, SEGMENT_UNIQUE_ID);
     RunThreadOnAllCores(WriteSegmentRegisters, 1, &sr_table, 0x8000);
 
+    // A region that could not be mapped completely is dropped. The PTEs written for it map claimed memory
+    // and stay harmless.
+    size_t mapped = 0;
     for (const auto &region : ActiveRegions()) {
         DEBUG_FUNCTION_LINE_VERBOSE("Mapping %08X-%08X => %08X-%08X", region.effective.start, region.effective.end, region.physical.start, region.physical.end);
-        if (!MapRegion(region, sr_table, page_table)) {
-            DEBUG_FUNCTION_LINE_ERR("Failed to map %08X-%08X", region.effective.start, region.effective.end);
-            break;
+        if (MapRegion(region, sr_table)) {
+            active_regions_storage[mapped++] = region;
+        } else {
+            DEBUG_FUNCTION_LINE_ERR("Failed to map %08X-%08X, it is not used", region.effective.start, region.effective.end);
         }
     }
-
-    DCFlushRange(page_table, PAGE_TABLE_SIZE);
-    KernelWritePTE((uint32_t) page_table, PAGE_TABLE_SIZE);
-
-    // Some games (e.g. Minecraft) expect the default heap to be empty, leave nothing behind.
-    memset(page_table, 0, PAGE_TABLE_SIZE);
-    gMEMFreeToDefaultHeapForThreads(page_table);
+    active_region_count = mapped;
+    return active_region_count;
 }
 
 void MemoryMapping_CreateHeaps() {
