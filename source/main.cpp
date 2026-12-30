@@ -63,10 +63,12 @@ WUMS_INITIALIZE(args) {
 
     // Mark the memory we map as allocated in the heaps that own it (HOME Menu, root.rpx, error process, loader) and map
     // only what could be claimed. The BAT region is set up before this module runs and needed for code
-    // execution, it stays mapped either way.
+    // execution, so we have to stop if it could not be claimed.
     const auto claims = MemoryMapping_ClaimHeaps();
     if (!claims.bat) {
-        DEBUG_FUNCTION_LINE_ERR("The BAT region %08X-%08X could not be claimed in the root.rpx heap; it stays mapped", BAT_REGION_PHYSICAL.start, BAT_REGION_PHYSICAL.end);
+        // Our code already runs in the BAT region, so we can't do without it. But root.rpx may still use this memory.
+        OSFatal("homebrew_memorymapping: the BAT region could not be claimed in the root.rpx heap.\n"
+                "The system version is not supported.");
     }
     if (MemoryMapping_SetActiveRegions(claims.regions) == 0) {
         OSFatal("homebrew_memorymapping: none of the memory regions could be claimed.\n"

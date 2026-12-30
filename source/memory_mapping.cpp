@@ -159,15 +159,20 @@ namespace {
     constexpr uint16_t EXP_HEAP_FREE_TAG = 0x4652; // 'FR'
 
     bool CheckMemExpHeapBlock(MEMExpHeap *heap, MEMExpHeapBlockList *list, uint16_t tag, const char *list_name, uint32_t &total_size) {
+        const auto heap_start = (uint32_t) heap->header.dataStart;
+        const auto heap_end   = (uint32_t) heap->header.dataEnd;
+
         MEMExpHeapBlock *prev_block = nullptr;
         for (auto *cur = list->head; cur != nullptr; cur = cur->next) {
             if (cur->prev != prev_block) {
                 DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] \"%s\" prev is invalid. expected %08X actual %08X", list_name, (uint32_t) prev_block, (uint32_t) cur->prev);
                 return false;
             }
-            if (cur < heap->header.dataStart || cur > heap->header.dataEnd || ((uint32_t) cur + sizeof(MEMExpHeapBlock) + cur->blockSize) > (uint32_t) heap->header.dataEnd) {
-                DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] Block is not inside heap. block: %08X size %d; heap start %08X heap end %08X", (uint32_t) cur,
-                                        sizeof(MEMExpHeapBlock) + cur->blockSize, (uint32_t) heap->header.dataStart, (uint32_t) heap->header.dataEnd);
+
+            const auto block_start = (uint32_t) cur;
+            const auto block_size  = (uint32_t) sizeof(MEMExpHeapBlock) + cur->blockSize;
+            if (block_start < heap_start || block_start + block_size > heap_end) {
+                DEBUG_FUNCTION_LINE_ERR("[Exp Heap Check] Block is not inside heap. block: %08X size %d; heap start %08X heap end %08X", block_start, block_size, heap_start, heap_end);
                 return false;
             }
             if (cur->tag != tag) {
@@ -175,7 +180,8 @@ namespace {
                 return false;
             }
 
-            total_size += cur->blockSize + (cur->attribs >> 8 & 0x7fffff) + sizeof(MEMExpHeapBlock);
+            const uint32_t align_padding = (cur->attribs >> 8) & 0x7FFFFF;
+            total_size += block_size + align_padding;
             prev_block = cur;
         }
         if (prev_block != list->tail) {
@@ -220,6 +226,10 @@ namespace {
     }
 #pragma GCC diagnostic pop
 
+    MEMHeapHandle GetHeapHandleForRegion(const MappedRegion &region) {
+        return reinterpret_cast<MEMHeapHandle>(region.effective.start);
+    }
+
     void *AllocFromRegions(uint32_t size, int32_t align, bool video_only) {
         uint32_t align_abs  = align < 0 ? -align : align;
         uint32_t alloc_size = align_abs > 0 ? (size + align_abs - 1) & ~(align_abs - 1) : size;
@@ -229,7 +239,7 @@ namespace {
             if (video_only && !region.is_video) {
                 continue;
             }
-            result = MEMAllocFromExpHeapEx((MEMHeapHandle) region.effective.start, alloc_size, align);
+            result = MEMAllocFromExpHeapEx(GetHeapHandleForRegion(region), alloc_size, align);
             if (result != nullptr) {
                 break;
             }
@@ -275,7 +285,7 @@ size_t MemoryMapping_SetupMemoryMapping() {
     KernelReadSRs(&sr_table);
     sr_table.value[MEMORY_START_BASE >> 28] = SEGMENT_UNIQUE_ID;
     DEBUG_FUNCTION_LINE_VERBOSE("Setting SR[%d] to %08X", MEMORY_START_BASE >> 28, SEGMENT_UNIQUE_ID);
-    RunThreadOnAllCores(WriteSegmentRegisters, 1, &sr_table, 0x8000);
+    RunThreadOnAllCores(WriteSegmentRegisters, 1, &sr_table, 0x2000);
 
     // A region that could not be mapped completely is dropped. The PTEs written for it map claimed memory
     // and stay harmless.
@@ -308,7 +318,7 @@ void MemoryMapping_CreateHeaps() {
 
 void MemoryMapping_CheckHeaps() {
     for (const auto &region : ActiveRegions()) {
-        if (!CheckMemExpHeap((MEMExpHeap *) region.effective.start)) {
+        if (!CheckMemExpHeap((MEMExpHeap *) GetHeapHandleForRegion(region))) {
             DEBUG_FUNCTION_LINE_ERR("MemoryMapping heap %08X is corrupted.", region.effective.start);
 #ifdef DEBUG
             OSFatal("homebrew_memorymapping: Heap is corrupted");
@@ -330,8 +340,8 @@ void MemoryMapping_Free(void *ptr) {
         return;
     }
     for (const auto &region : ActiveRegions()) {
-        if (region.containsEffective((uint32_t) ptr)) {
-            MEMFreeToExpHeap((MEMHeapHandle) region.effective.start, ptr);
+        if (region.effective.contains((uint32_t) ptr)) {
+            MEMFreeToExpHeap(GetHeapHandleForRegion(region), ptr);
             break;
         }
     }
@@ -340,7 +350,7 @@ void MemoryMapping_Free(void *ptr) {
 
 MEMHeapHandle MemoryMapping_FindContainHeap(void *block) {
     for (const auto &region : ActiveRegions()) {
-        auto *heap = (MEMExpHeap *) region.effective.start;
+        auto *heap = (MEMExpHeap *) GetHeapHandleForRegion(region);
         if (block >= heap->header.dataStart && block < heap->header.dataEnd) {
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
@@ -353,11 +363,11 @@ MEMHeapHandle MemoryMapping_FindContainHeap(void *block) {
 }
 
 uint32_t MemoryMapping_EffectiveToPhysical(uint32_t address) {
-    if (address >= BAT_REGION_EFFECTIVE.start && address < BAT_REGION_EFFECTIVE.end) {
+    if (BAT_REGION_EFFECTIVE.contains(address)) {
         return address - BAT_REGION_EFFECTIVE.start + BAT_REGION_PHYSICAL.start;
     }
     for (const auto &region : ActiveRegions()) {
-        if (region.containsEffective(address)) {
+        if (region.effective.contains(address)) {
             return address - region.effective.start + region.physical.start;
         }
     }
@@ -365,11 +375,11 @@ uint32_t MemoryMapping_EffectiveToPhysical(uint32_t address) {
 }
 
 uint32_t MemoryMapping_PhysicalToEffective(const uint32_t address) {
-    if (address >= BAT_REGION_PHYSICAL.start && address < BAT_REGION_PHYSICAL.end) {
+    if (BAT_REGION_PHYSICAL.contains(address)) {
         return address - BAT_REGION_PHYSICAL.start + BAT_REGION_EFFECTIVE.start;
     }
     for (const auto &region : ActiveRegions()) {
-        if (address >= region.physical.start && address < region.physical.end) {
+        if (region.physical.contains(address)) {
             return address - region.physical.start + region.effective.start;
         }
     }
@@ -429,10 +439,10 @@ uint32_t MemoryMapping_GetAllocatableSize() {
 uint32_t MemoryMapping_GetAllocatableSizeEx(uint32_t align) {
     uint32_t res = 0;
     for (const auto &region : ActiveRegions()) {
-        uint32_t curRes = MEMGetAllocatableSizeForExpHeapEx((MEMHeapHandle) region.effective.start, align);
-        DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetAllocatableSizeForExpHeapEx: %d KiB", region.effective.start, curRes / 1024);
-        if (curRes > res) {
-            res = curRes;
+        uint32_t cur_heap_size = MEMGetAllocatableSizeForExpHeapEx((MEMHeapHandle) region.effective.start, align);
+        DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetAllocatableSizeForExpHeapEx: %d KiB", region.effective.start, cur_heap_size / 1024);
+        if (cur_heap_size > res) {
+            res = cur_heap_size;
         }
     }
     return res;
@@ -441,9 +451,9 @@ uint32_t MemoryMapping_GetAllocatableSizeEx(uint32_t align) {
 uint32_t MemoryMapping_GetFreeSpace() {
     uint32_t res = 0;
     for (const auto &region : ActiveRegions()) {
-        uint32_t curRes = MEMGetTotalFreeSizeForExpHeap((MEMHeapHandle) region.effective.start);
-        DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetTotalFreeSizeForExpHeap: %d KiB", region.effective.start, curRes / 1024);
-        res += curRes;
+        uint32_t cur_heap_free_size = MEMGetTotalFreeSizeForExpHeap((MEMHeapHandle) region.effective.start);
+        DEBUG_FUNCTION_LINE_VERBOSE("heap at %08X MEMGetTotalFreeSizeForExpHeap: %d KiB", region.effective.start, cur_heap_free_size / 1024);
+        res += cur_heap_free_size;
     }
     return res;
 }
