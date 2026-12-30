@@ -73,8 +73,6 @@ struct MappedRegion {
     EffectiveRegion effective;
     PhysicalRegion physical;
     bool is_video;
-
-    [[nodiscard]] constexpr bool containsEffective(const uint32_t address) const { return effective.contains(address); }
 };
 
 constexpr size_t MAPPED_REGION_COUNT = HEAP_COUNT + 1; // the heaps, then the video region
