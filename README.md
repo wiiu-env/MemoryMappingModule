@@ -17,6 +17,7 @@ can't be claimed is not used. If the BAT region can't be claimed, the module sto
 | Heap 2 | 0x31000000-0x31E20000 | 14464 KiB | root.rpx, default heap |
 | Heap 3 | 0x2D8E0000-0x2DFA0000 | 6912 KiB | HOME Menu, default heap |
 | Heap 4 | 0x2D3C0000-0x2D880000 | 4864 KiB | HOME Menu, sead heap "Remain" |
+| Heap 5 | 0x33A60000-0x33E60000 | 4096 KiB | error process, default heap |
 | Video | 0x1A020000-0x1AE80000 | 14720 KiB | loader, shared read heap |
 
 The regions are defined in `source/memory_mapping.h`, the claiming is explained in `source/claim_memory/heap_claims.cpp`.
