@@ -1,4 +1,4 @@
-FROM ghcr.io/wiiu-env/devkitppc:20260225
+FROM ghcr.io/wiiu-env/devkitppc:20261208
 
 COPY --from=ghcr.io/wiiu-env/libkernel:20260331 /artifacts $DEVKITPRO
 COPY --from=ghcr.io/wiiu-env/libfunctionpatcher:20260331 /artifacts $DEVKITPRO
