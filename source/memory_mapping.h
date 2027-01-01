@@ -23,6 +23,7 @@ enum class MemoryOwner {
     HomeMenuSeadRemain,   // sead::ExpHeap "Remain" of the HOME Menu (child of its sead RootHeap, a used block of the HOME Menu heap)
     RootHeap,             // free tail of the default MEMExpHeap of root.rpx
     LoaderSharedReadHeap, // free block of the loader's shared read heap (TinyHeap); reachable by the GPU
+    ErrorHeap,            // free tail of the default MEMExpHeap of the error process
 };
 
 template<typename>
@@ -58,6 +59,7 @@ constexpr PhysicalRegion HEAP_REGIONS[] = {
         {0x31000000, 0x31E20000, MemoryOwner::RootHeap},           // heap 2, 14464 kB
         {0x2D8E0000, 0x2DFA0000, MemoryOwner::HomeMenuHeap},       // heap 3, 6912 kB
         {0x2D3C0000, 0x2D880000, MemoryOwner::HomeMenuSeadRemain}, // heap 4, 4864 kB
+        {0x33A60000, 0x33E60000, MemoryOwner::ErrorHeap},          // heap 5, 4096 kB
 };
 constexpr size_t HEAP_COUNT = std::size(HEAP_REGIONS);
 

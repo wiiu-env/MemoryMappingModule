@@ -28,12 +28,14 @@ namespace {
     constexpr ForeignMemory HOME_MENU_DATA({0x10000000, 0x18000000}, 0x28000000);
     constexpr ForeignMemory HOME_MENU_CODE({0x08000000, 0x10000000}, 0x28000000); // same PA as the data: code is at the top
     constexpr ForeignMemory LOADER_SHARED_READ({0xF8000000, 0xFB000000}, 0x18000000);
+    constexpr ForeignMemory ERROR_DATA({0x10000000, 0x10E60000}, 0x33000000);
 
     // Where we search for the headers of the heaps. Only the header has to be in this range, not the whole heap.
     constexpr EARange ROOT_HEAP_SCAN       = {0x10000000, 0x12000000};
     constexpr EARange HOME_MENU_HEAP_SCAN  = {0x10000000, 0x12000000}; // 32 MB, a generous guess
     constexpr EARange HOME_MENU_CODE_SCAN  = {0x0FFF0000, 0x10000000}; // the last 64 KB of the code area
-    constexpr uint32_t SEAD_HEAP_SCAN_SIZE = 0x100000;                 // the 1 MB below the region
+    constexpr EARange ERROR_HEAP_SCAN      = {0x10000000, 0x10E60000};
+    constexpr uint32_t SEAD_HEAP_SCAN_SIZE = 0x100000; // the 1 MB below the region
 
     // This one is always at the same address, in the loader's globals.
     constexpr uint32_t LOADER_SHARED_READ_HEADER = 0xFA000000 + 0x18 + 0x830;
@@ -118,6 +120,16 @@ namespace {
                     return false;
                 }
                 return heap->Claim("shared read heap", ToEARange(mem, region));
+            }
+            case MemoryOwner::ErrorHeap: {
+                const auto &mem    = ERROR_DATA;
+                const auto heap_ea = FindBiggestExpHeapInRange(mem, ERROR_HEAP_SCAN);
+                if (!heap_ea) {
+                    DEBUG_FUNCTION_LINE_ERR("error heap: not found");
+                    return false;
+                }
+                const auto heap_tail = GetHeapTailToClaim(region.owner, bat_region, mapped_regions);
+                return ClaimExpHeapTail("error heap", mem, heap_ea.value(), ToEARange(mem, heap_tail));
             }
         }
         return false;
