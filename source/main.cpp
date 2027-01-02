@@ -1,6 +1,7 @@
 #include "claim_memory/heap_claims.h"
 #include "function_patches.h"
 #include "globals.h"
+#include "gpu_access.h"
 #include "logger.h"
 #include "memory_mapping.h"
 #include "version.h"
@@ -79,6 +80,12 @@ WUMS_INITIALIZE(args) {
         OSFatal("homebrew_memorymapping: none of the memory regions could be mapped.");
     }
     MemoryMapping_CreateHeaps();
+
+    const bool gpu_access = EnableGPUAccessToAllRegions();
+    MemoryMapping_SetGPUCanAccessAllRegions(gpu_access);
+    if (!gpu_access) {
+        DEBUG_FUNCTION_LINE_WARN("The GPU can only access the video region");
+    }
 
     /* We can not use FunctionPatcher_InitLibrary here because OSDynLoadAcquire is not patched yet.
     if (FunctionPatcher_InitLibrary() != FUNCTION_PATCHER_RESULT_SUCCESS) {
