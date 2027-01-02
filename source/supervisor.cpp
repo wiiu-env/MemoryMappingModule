@@ -14,7 +14,7 @@
 constexpr uint32_t SYSCALL_SLOT = 0x51;
 
 // supervisor_asm.s
-extern "C" void CallSyscall0x51(uint32_t arg0, const void *arg1);
+extern "C" int32_t CallSyscall0x51(uint32_t arg0, const void *arg1);
 extern "C" const uint8_t SetBATsSyscall[], SetBATsSyscallEnd[];
 
 namespace {
@@ -86,4 +86,17 @@ void SetIBAT4DBAT5OnAllCores(uint32_t upper, uint32_t lower) {
 void WriteKernelInstructions(std::span<const KernelPatch> patches) {
     KernelPatchSyscall(SYSCALL_SLOT, (uint32_t) SC_WriteKernelInstructions);
     CallSyscall0x51(patches.size(), patches.data());
+}
+
+uint32_t ReadKernelInstruction(uint32_t physical_address) {
+    WUT_ALIGNAS(0x20)
+    uint32_t buf[8] = {};
+    DCFlushRange(buf, sizeof(buf));
+    KernelCopyData(ToPhysical(buf), physical_address, sizeof(uint32_t));
+    return buf[0];
+}
+
+int32_t CallKernelFunction(uint32_t address, uint32_t arg) {
+    KernelPatchSyscall(SYSCALL_SLOT, address);
+    return CallSyscall0x51(arg, nullptr);
 }

@@ -63,8 +63,8 @@ constexpr PhysicalRegion HEAP_REGIONS[] = {
 };
 constexpr size_t HEAP_COUNT = std::size(HEAP_REGIONS);
 
-// The GPU can't reach 0x28000000-0x32000000, so video memory comes from the loader's shared read heap
-// (tracking at 0xFA000000 + 0x18 + 0x830).
+// By default the GPU can't reach the memory of the heaps above, so video memory comes from the loader's shared read heap
+// (tracking at 0xFA000000 + 0x18 + 0x830). If we succeed to patch this limit, then the heaps are the fallback.
 constexpr PhysicalRegion VIDEO_REGION = {0x1A020000, 0x1AE80000, MemoryOwner::LoaderSharedReadHeap}; // 14720 kB
 
 constexpr uint32_t MEMORY_START_BASE       = 0x80000000; // SR8, unused by Cafe OS
@@ -158,6 +158,8 @@ void MemoryMapping_CreateHeaps();
 void MemoryMapping_CheckHeaps();
 
 void *MemoryMapping_Alloc(uint32_t size, int32_t align);
+
+void MemoryMapping_SetGPUCanAccessAllRegions(bool can_access);
 
 void *MemoryMapping_AllocVideoMemory(uint32_t size, int32_t align);
 

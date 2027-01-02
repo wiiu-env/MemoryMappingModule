@@ -22,6 +22,8 @@ namespace {
     std::array<MappedRegion, MAPPED_REGION_COUNT> active_regions_storage{};
     size_t active_region_count = 0;
 
+    bool gpu_can_access_all_regions = false;
+
     std::span<const MappedRegion> ActiveRegions() {
         return {active_regions_storage.data(), active_region_count};
     }
@@ -331,8 +333,17 @@ void *MemoryMapping_Alloc(uint32_t size, int32_t align) {
     return AllocFromRegions(size, align, false);
 }
 
+void MemoryMapping_SetGPUCanAccessAllRegions(const bool can_access) {
+    gpu_can_access_all_regions = can_access;
+}
+
 void *MemoryMapping_AllocVideoMemory(uint32_t size, int32_t align) {
-    return AllocFromRegions(size, align, true);
+    // first try video-only-memory then the "normal" heaps
+    void *result = AllocFromRegions(size, align, true);
+    if (result == nullptr && gpu_can_access_all_regions) {
+        result = AllocFromRegions(size, align, false);
+    }
+    return result;
 }
 
 void MemoryMapping_Free(void *ptr) {

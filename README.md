@@ -21,6 +21,11 @@ can't be claimed is not used. If the BAT region can't be claimed, the module sto
 | Video | 0x1A020000-0x1AE80000 | 14720 KiB | loader, shared read heap |
 
 The regions are defined in `source/memory_mapping.h`, the claiming is explained in `source/claim_memory/heap_claims.cpp`.
+
+The GPU can normally only reach the video region and the memory of the foreground process. The module patches the PPC kernel
+so that the GPU can access all regions. `MEMAllocFromMappedMemoryForGX2Ex` uses the video region
+first and the heaps once it is full. If the patch can't be applied, it only uses the video region.
+
 Claims are never undone: after changing the bounds of a region, reboot the console.
 
 ## Buildflags
